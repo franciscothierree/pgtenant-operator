@@ -2,16 +2,19 @@
 
 A Kubernetes operator, written in Go, that provisions databases, roles and grants on an existing PostgreSQL server from custom resources. It rotates credentials without an invalid-password window and repairs changes made by hand in PostgreSQL. It never creates or configures the server itself.
 
+**How it compares.** CloudNativePG and zalando/postgres-operator create and operate PostgreSQL clusters: instances, replication, failover, backups. This operator runs no PostgreSQL. It manages tenants (databases, roles, grants, credentials) on a server that already exists, for example a managed or shared instance.
+
 ## What it does
 
-- Three CRDs in `pgtenant.dev/v1alpha1`: `PostgresServer` (how to reach a server and which Secret holds the admin credentials), `Database`, `DatabaseRole`.
-- Every pass reads the real state with SQL (`pg_database`, `pg_roles`, `pg_auth_members`, ACLs through `aclexplode`, `pg_stat_activity`) and issues only the statements that are missing. Nothing is remembered between two passes.
-- Each `DatabaseRole` gets a Secret with the keys `username`, `password`, `host`, `port`, `database` and `uri`.
-- Rotation uses two login roles (`<roleName>_a`, `<roleName>_b`) behind one `NOLOGIN` group role that holds the grants. The new password is set on the login role that is not in the Secret, then the Secret is switched. The previous login role keeps working for `spec.rotation.gracePeriod` (default 5m), then is set to `NOLOGIN`. Open sessions are not terminated. A rotation forced during that grace period is postponed to its end.
-- Drift repair: passwords, role attributes, memberships, database and schema privileges, privileges handed back to PUBLIC, a dropped database and a deleted Secret are put back. Each repair increments `pgtenant_drift_repairs_total{kind,type}` and emits a `DriftRepaired` event.
-- `deletionPolicy: Retain | Drop` (default `Retain`). `Drop` does not drop a database that has an active connection, nor a role that has an open session or still owns objects; a refused drop changes nothing. `DROP DATABASE ... WITH (FORCE)` and `DROP OWNED` are never issued.
-- Validation at admission: CEL and schema rules in the CRDs (identifier pattern, reserved names, rotation bounds), and a validating webhook that refuses changes to immutable fields.
-- Status: `Database` and `DatabaseRole` report the conditions `Ready` and `Synced`, `PostgresServer` reports `Ready`. All carry `observedGeneration`.
+- **CRDs.** `PostgresServer` (host, port, `sslMode`, Secret with the admin credentials), `Database`, `DatabaseRole`, in `pgtenant.dev/v1alpha1`.
+- **Reconciliation.** Every pass reads the real state with SQL (`pg_database`, `pg_roles`, `pg_auth_members`, ACLs through `aclexplode`, `pg_stat_activity`) and issues only the statements that are missing. Nothing is kept in memory between two passes.
+- **Credentials.** Each `DatabaseRole` gets a Secret with the keys `username`, `password`, `host`, `port`, `database` and `uri`.
+- **Rotation.** Two login roles (`<roleName>_a`, `<roleName>_b`) behind one `NOLOGIN` group role that holds the grants. The new password is set on the login role that is not in the Secret, then the Secret is switched. The previous login role keeps working for `spec.rotation.gracePeriod` (default 5m), then is set to `NOLOGIN`. Open sessions are not terminated. On a schedule (`spec.rotation.interval`) or on demand (annotation).
+- **Drift repair.** Passwords, role attributes, memberships, database and schema privileges, privileges handed back to PUBLIC, a dropped database and a deleted Secret are put back. Each repair increments `pgtenant_drift_repairs_total{kind,type}`; each pass that repairs something emits one `DriftRepaired` event.
+- **Deletion.** `deletionPolicy: Retain` (default) or `Drop`. `Drop` waits while the database has a connection, or while the role has a session or owns objects; in those cases nothing is changed. `DROP DATABASE ... WITH (FORCE)` and `DROP OWNED` are never issued.
+- **Validation.** CEL and schema rules in the CRDs (identifier pattern, reserved names, rotation bounds); a validating webhook refuses changes to immutable fields.
+- **Status.** `Ready` and `Synced` conditions on `Database` and `DatabaseRole`, `Ready` on `PostgresServer`, all with `observedGeneration`. No secret material in status, events or logs.
+- **Operations.** Leader election, per-resource exponential backoff, a 30s deadline on the PostgreSQL work of a pass, Prometheus metrics, Helm chart, Grafana dashboard.
 
 ## Architecture
 
@@ -145,8 +148,10 @@ The envtest suite (`internal/controller/*_test.go`) runs the controllers against
 | Privileges changed by hand | Grants what is missing, revokes what is extra | "repairs manual drift": "a revoked CONNECT privilege", "an extra database privilege", "a revoked schema privilege" (`databaserole_controller_test.go`); "revokes a privilege handed back to PUBLIC" (`database_controller_test.go`) |
 | Database dropped by hand | Recreates it and counts the repair | "recreates a database dropped by hand and counts the repair" (`database_controller_test.go`) |
 | Secret deleted | Recreates it on the other login role; the lost credential keeps its grace period | "recreates a deleted Secret on the other login role, keeping the lost credential valid" (`databaserole_controller_test.go`) |
+| Secret deleted during the grace period of a rotation | Recreates it on the older login role; the lost credential keeps its grace period | "rebuilds a Secret deleted during the grace period on the older login role, keeping the lost credential valid" (`rotation_test.go`) |
 | Rotation with a connected client | Open session untouched; old credential valid for the grace period, refused after it | "keeps a connected client working through a forced rotation" (`rotation_test.go`); "rotates the credential while a client stays connected" (`e2e_test.go`) |
 | Second forced rotation during the grace period of the first | Postponed to the end of the grace period (`RotationDeferred`); both credentials keep working | "postpones a second forced rotation until the grace period of the first is over" (`rotation_test.go`) |
+| A statement never returns (lock held by another session) | The pass is cut after its deadline, reason `ServerUnreachable`; other resources are still reconciled | "gives up on a statement that hangs, without holding up the other resources" (`databaserole_controller_test.go`) |
 | PostgreSQL unreachable | `Synced=False`, `Ready=Unknown`, reason `ServerUnreachable`; exponential backoff; Secret left alone; recovers | "backs off while PostgreSQL is unreachable and recovers when it returns" (`failure_test.go`); "backs off while PostgreSQL is down and recovers when it is back" (`e2e_test.go`) |
 | Database deleted with `Drop` while in use | Not dropped; reason `ActiveConnections`; dropped once the sessions are closed | "refuses to drop a database with active connections and says why" (`database_controller_test.go`); "refuses to drop a database in use, then drops it once free" (`e2e_test.go`) |
 | Role deleted with `Drop` while it has a session or owns objects | Nothing is revoked or dropped, the credential still works; reason `ActiveConnections` or `RoleOwnsObjects` | "drops the roles with deletionPolicy Drop, but not while a session is open", "does not drop a role that owns tenant data, and says why" (`databaserole_controller_test.go`) |
@@ -155,41 +160,56 @@ The envtest suite (`internal/controller/*_test.go`) runs the controllers against
 | Two objects claim the same database or role name | The older one keeps it; the other reports `NameConflict` / `RoleNameConflict` and drops nothing when deleted | "refuses a second Database for the same database, and does not let it drop the first one's" (`database_controller_test.go`); "refuses a roleName that overlaps the login roles of another DatabaseRole" (`databaserole_controller_test.go`) |
 | Wrong `sslMode` | `Ready=False`, reason `TLSError`, no backoff as for an outage | "reports a TLS failure as a configuration error, not as an outage" (`database_controller_test.go`) |
 | Tenant creates its own schema | Its owner privileges are not treated as extra grants | "leaves schemas created by the tenant alone" (`databaserole_controller_test.go`) |
-| `roleName` equal to the operator's admin role | Refused, reason `RoleNameConflict`; the admin role is not altered | "refuses a roleName that collides with the operator's own admin role" (`databaserole_controller_test.go`) |
+| `roleName` equal to the operator's admin role | Refused, reason `RoleNameConflict`; the admin role is not altered, and the object is released when deleted, also with `Drop` | "refuses a roleName that collides with the operator's own admin role" (`databaserole_controller_test.go`) |
 | Target Secret exists and is not owned | Left untouched; reason `SecretConflict` | "does not overwrite a Secret it does not own" (`databaserole_controller_test.go`) |
 | Secret material leaking | Passwords appear only in the Secret | "never writes a password to status, events or logs" (`rotation_test.go`) |
 | Invalid or immutable change | Refused at admission | "rejects invalid specs with CEL and schema rules" (`database_controller_test.go`, `databaserole_controller_test.go`); `internal/webhook/v1alpha1/webhook_test.go`; "rejects invalid and immutable changes at admission" (`e2e_test.go`) |
-
-## How it compares
-
-CloudNativePG and zalando/postgres-operator create and operate PostgreSQL clusters: instances, replication, failover, backups. This operator runs no PostgreSQL. It manages tenants (databases, roles, grants, credentials) on a server that already exists, for example a managed or shared instance.
 
 ## Scope and limits
 
 Personal project. Tested with envtest and on kind only. In my mission I made small changes to a team's operators; I did not write them. This repository is where I wrote one end to end.
 
-- Never run in production.
-- Tested only with a superuser admin role, on PostgreSQL 18 (`postgres:18-alpine`). With a less privileged admin, a `GRANT` or `REVOKE` PostgreSQL answers with a warning would be taken for a success.
-- A server that refuses the operator's login as the tenant role (`pg_hba.conf`) is reported as `LoginRejected`; that path has a unit test of the error classification only.
-- Grants stop at database level (`CONNECT` always, `CREATE`, `TEMPORARY`) and schema level (`USAGE`, `CREATE`). No table-level grants, no default privileges. Schemas must already exist.
+Never run in production. One API version, `v1alpha1`; no CRD version upgrade has been exercised.
+
+**Trust model**
+
+- No ownership marker in PostgreSQL. A database or role that already exists with the requested name is adopted and brought in line with the spec. Whoever may create a `Database` or a `DatabaseRole` can therefore take over any existing database or role of the server, except the system databases, names starting with `pg_` and the operator's admin role.
+- Two objects claiming the same name are refused only within one namespace and one `PostgresServer` object. Two namespaces or two `PostgresServer` objects pointing at the same server are not detected.
 - References are same-namespace only: `serverRef`, `databaseRef`, and the admin Secret of a `PostgresServer`.
-- No ownership marker in PostgreSQL. A database or role that already exists with the requested name is adopted and brought in line with the spec. Two objects claiming the same name are refused only within one namespace and one `PostgresServer` object; two namespaces or two `PostgresServer` objects pointing at the same server are not detected.
-- Memberships are repaired in one direction: a tenant role added to another role is removed from it; another role added to a tenant's group role is not detected.
-- A `DatabaseRole` deleted with `Drop` gets its login roles closed just before the drop; if a session slipped in at that moment the drop waits and the login roles stay closed.
-- Database connections held by autovacuum workers are not counted as active; this filter has no test.
 - The operator caches every Secret of the cluster and its ClusterRole can read, create and update all of them; it is not restricted to chosen namespaces.
-- Deleting a whole namespace can remove the `PostgresServer` before the objects that need it for `Drop`; they then wait on `ServerNotFound` and must be released by hand.
-- TLS is limited to `sslMode`; there is no field for a CA certificate or a client certificate. `verify-ca` and `verify-full` therefore check the server certificate against the trust store of the operator image, which works only for a publicly trusted CA; not tested.
 - Metrics are served over plain HTTP without authentication (`--metrics-secure=false` in the chart).
-- No connection pool. Connections are opened per pass and closed at the end: one for a `Database`, up to three for a `DatabaseRole`, including one login with the tenant credential to detect password drift.
+
+**PostgreSQL**
+
+- Tested only with a superuser admin role, on PostgreSQL 18 (`postgres:18-alpine`). With a less privileged admin, a `GRANT` or `REVOKE` that PostgreSQL answers with a warning would be taken for a success.
+- Grants stop at database level (`CONNECT` always, `CREATE`, `TEMPORARY`) and schema level (`USAGE`, `CREATE`). No table-level grants, no default privileges. Schemas must already exist.
+- Memberships are repaired in one direction: a tenant role added to another role is removed from it; another role added to a tenant's group role is not detected.
+- TLS is limited to `sslMode`; there is no field for a CA certificate or a client certificate. `verify-ca` and `verify-full` therefore check the server certificate against the trust store of the operator image, which works only for a publicly trusted CA; not tested.
+- A server that refuses the operator's login as the tenant role (`pg_hba.conf`) is reported as `LoginRejected`; that path has a unit test of the error classification only.
+- Database connections held by autovacuum workers are not counted as active; this filter has no test.
+
+**Deletion**
+
+- A `Drop` of a `DatabaseRole` can also be refused after its first changes: the login roles are closed just before the drop, and the operator's grants are revoked. If a session slipped in at that moment, or if the role still holds privileges the operator did not grant, the object waits in that state, with the reason in its condition.
+- Deleting a whole namespace can remove the `PostgresServer` or its admin Secret before the objects that need them for `Drop`; they then wait on `ServerNotFound` or `AdminSecretError` and must be released by hand (remove the finalizer).
+
+**Timing and scale**
+
 - Drift in PostgreSQL is found at the resync interval (`--resync-interval`, default 1m), not instantly. A deleted Secret is the exception: it is watched.
 - While PostgreSQL is down, retries back off up to 5m per resource, so recovery can be noticed up to 5m late.
-- The chart ships the CRDs in `crds/`; Helm installs them once and does not upgrade them.
+- A rotation forced during the grace period of the previous one is postponed to its end.
+- One worker per controller and no connection pool. Connections are opened per pass and closed at the end: one for a `Database`, up to three for a `DatabaseRole`, including one login with the tenant credential to detect password drift. Not measured beyond a handful of objects.
+
+**Packaging**
+
 - The webhook certificate is generated by Helm at install time (`webhook.certificateValidityDays`, default 3650) and kept on upgrade. No cert-manager integration, no automatic renewal; a renderer without cluster access (`helm template`, some GitOps tools) generates a new certificate at every render. With `failurePolicy: Fail`, updates of `Database` and `DatabaseRole` are refused while the webhook is unreachable.
-- The Grafana dashboard (`config/grafana/pgtenant-operator.json`) was validated as JSON but not loaded into a Grafana instance.
+- The chart ships the CRDs in `crds/`; Helm installs them once and does not upgrade them.
+
+**Not verified**
+
 - The CI workflow is written and checked with actionlint but has not run on GitHub yet.
 - `make docker-buildx` (arm64 + amd64) has not completed here: the arm64 image is the one built and tested, the amd64 half was stopped for lack of disk space.
-- One API version, `v1alpha1`. No CRD version upgrade has been exercised.
+- The Grafana dashboard (`config/grafana/pgtenant-operator.json`) was validated as JSON but not loaded into a Grafana instance.
 
 ## Development
 

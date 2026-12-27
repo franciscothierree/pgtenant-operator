@@ -62,10 +62,15 @@ from `rotate-request`.
   not in use, so whoever still holds the lost credential keeps the grace
   period. PostgreSQL decides when only one login role is open. When both are
   (a rotation is within its grace period), `status.activeUsername` says which
-  one was published last. This is the only decision that reads status; if
-  that status is stale, the holder of the lost credential loses the grace
-  period. In that same case the older of the two credentials is cut short:
+  one was published last. This is the only decision that reads status. It is
+  read from the API server, since the informer cache can still hold the copy
+  from before the rotation. If the operator died between the Secret switch
+  and the status write, that status is stale and the holder of the lost
+  credential loses the grace period. In that same case the older of the two credentials is cut short:
   with a Secret deleted during a grace period one of the two has to go.
+  Proven by "rebuilds a Secret deleted during the grace period on the older
+  login role, keeping the lost credential valid" in
+  `internal/controller/rotation_test.go`.
 - Two extra roles per tenant, and `pg_stat_activity.usename` shows `app_a` or
   `app_b`, not `app`.
 
