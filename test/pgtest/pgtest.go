@@ -1,0 +1,145 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+// Package pgtest starts a real PostgreSQL server in a container for the
+// integration tests, and offers a TCP proxy that can cut the connection to
+// it on demand.
+package pgtest
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/franciscothierree/pgtenant-operator/internal/postgres"
+)
+
+const (
+	defaultImage = "postgres:18-alpine"
+	// ImageEnv overrides the PostgreSQL image used by the tests.
+	ImageEnv = "PGTENANT_TEST_POSTGRES_IMAGE"
+
+	adminUser    = "postgres"
+	startTimeout = 90 * time.Second
+)
+
+// Server is a running PostgreSQL container.
+type Server struct {
+	Host     string
+	Port     int32
+	User     string
+	Password string
+
+	containerID string
+}
+
+// Start runs a PostgreSQL container with a random admin password, published
+// on a random local port, and waits until it accepts connections.
+func Start(ctx context.Context) (*Server, error) {
+	image := os.Getenv(ImageEnv)
+	if image == "" {
+		image = defaultImage
+	}
+	secret := make([]byte, 16)
+	if _, err := rand.Read(secret); err != nil {
+		return nil, err
+	}
+	server := &Server{Host: "127.0.0.1", User: adminUser, Password: hex.EncodeToString(secret)}
+
+	out, err := docker(ctx, "run", "--detach", "--rm",
+		"--env", "POSTGRES_PASSWORD="+server.Password,
+		"--publish", "127.0.0.1::5432",
+		image)
+	if err != nil {
+		return nil, fmt.Errorf("starting %s: %w", image, err)
+	}
+	server.containerID = out
+
+	out, err = docker(ctx, "port", server.containerID, "5432/tcp")
+	if err != nil {
+		server.Stop()
+		return nil, err
+	}
+	hostPort, _, _ := strings.Cut(out, "\n")
+	port, err := strconv.ParseInt(hostPort[strings.LastIndex(hostPort, ":")+1:], 10, 32)
+	if err != nil {
+		server.Stop()
+		return nil, fmt.Errorf("parsing published port %q: %w", out, err)
+	}
+	server.Port = int32(port)
+
+	if err := server.waitReady(ctx); err != nil {
+		server.Stop()
+		return nil, err
+	}
+	return server, nil
+}
+
+// Stop removes the container.
+func (s *Server) Stop() {
+	_, _ = docker(context.Background(), "rm", "--force", "--volumes", s.containerID)
+}
+
+// Config returns the admin connection settings.
+func (s *Server) Config() postgres.Config {
+	return postgres.Config{Host: s.Host, Port: s.Port, User: s.User, Password: s.Password, SSLMode: "disable"}
+}
+
+// ConnString builds a connection string to the server for any user.
+func (s *Server) ConnString(user, password, database string) string {
+	return fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable&connect_timeout=5",
+		user, password, s.Host, s.Port, database)
+}
+
+// Connect opens an admin connection to the given database.
+func (s *Server) Connect(ctx context.Context, database string) (*pgx.Conn, error) {
+	return pgx.Connect(ctx, s.ConnString(s.User, s.Password, database))
+}
+
+func (s *Server) waitReady(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	for {
+		conn, err := s.Connect(ctx, "postgres")
+		if err == nil {
+			err = conn.Ping(ctx)
+			_ = conn.Close(ctx)
+			if err == nil {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("PostgreSQL not ready after %s: %w", startTimeout, err)
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+func docker(ctx context.Context, args ...string) (string, error) {
+	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("docker %s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
