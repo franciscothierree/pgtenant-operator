@@ -1,0 +1,65 @@
+# A stand-in for an application. It mounts the generated Secret and uses it in
+# two ways, to show what a rotation does to each:
+#   - "reconnect" opens a new connection every second with whatever the
+#     mounted Secret currently holds;
+#   - "session" keeps one connection open for the life of the pod.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-client
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orders-client
+  template:
+    metadata:
+      labels:
+        app: orders-client
+    spec:
+      terminationGracePeriodSeconds: 2
+      volumes:
+        - name: credentials
+          secret:
+            secretName: orders-db-credentials
+      containers:
+        - name: reconnect
+          image: postgres:18-alpine
+          imagePullPolicy: IfNotPresent
+          volumeMounts:
+            - name: credentials
+              mountPath: /credentials
+              readOnly: true
+          command:
+            - sh
+            - -c
+            - |
+              until psql "$(cat /credentials/uri)" -q -c "CREATE TABLE IF NOT EXISTS heartbeat (id bigserial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now())"; do
+                sleep 1
+              done
+              while true; do
+                if out=$(psql "$(cat /credentials/uri)" -qAt -c "INSERT INTO heartbeat DEFAULT VALUES RETURNING 'login=' || session_user || ' row=' || id" 2>&1); then
+                  echo "$(date -u +%T) ok   $out"
+                else
+                  echo "$(date -u +%T) FAIL $out"
+                fi
+                sleep 1
+              done
+        - name: session
+          image: postgres:18-alpine
+          imagePullPolicy: IfNotPresent
+          volumeMounts:
+            - name: credentials
+              mountPath: /credentials
+              readOnly: true
+          command:
+            - sh
+            - -c
+            - |
+              while true; do
+                echo "SELECT to_char(now() AT TIME ZONE 'UTC', 'HH24:MI:SS') || ' ok   login=' || session_user || ' backend_pid=' || pg_backend_pid();"
+                sleep 2
+              done | psql "$(cat /credentials/uri)" -qAt
+              echo "$(date -u +%T) FAIL session closed"
+              sleep 3600

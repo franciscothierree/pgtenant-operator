@@ -1,0 +1,6 @@
+image: postgres:18-alpine
+
+# Required. The demo and the e2e suite generate one at run time.
+adminPassword: ""
+
+storage: 1Gi

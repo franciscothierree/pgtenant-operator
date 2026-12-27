@@ -1,9 +1,14 @@
+# A server that already exists. The operator only needs to reach it and to
+# know which Secret holds a role allowed to create databases and roles.
 apiVersion: pgtenant.dev/v1alpha1
 kind: PostgresServer
 metadata:
-  labels:
-    app.kubernetes.io/name: pgtenant-operator
-    app.kubernetes.io/managed-by: kustomize
-  name: postgresserver-sample
+  name: main
+  namespace: demo
 spec:
-  # TODO(user): Add fields here
+  host: postgres.demo.svc
+  port: 5432
+  # The demo PostgreSQL has no TLS. Use require or verify-full on a real server.
+  sslMode: disable
+  adminSecretRef:
+    name: postgres-admin

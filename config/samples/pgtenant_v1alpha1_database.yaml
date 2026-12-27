@@ -1,9 +1,12 @@
 apiVersion: pgtenant.dev/v1alpha1
 kind: Database
 metadata:
-  labels:
-    app.kubernetes.io/name: pgtenant-operator
-    app.kubernetes.io/managed-by: kustomize
-  name: database-sample
+  name: orders
+  namespace: demo
 spec:
-  # TODO(user): Add fields here
+  serverRef:
+    name: main
+  name: orders
+  # Drop: deleting this object drops the database, once nothing is connected.
+  # The default, Retain, leaves it in place.
+  deletionPolicy: Drop
