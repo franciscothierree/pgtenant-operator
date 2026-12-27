@@ -38,8 +38,10 @@ const (
 )
 
 // Annotations of the credentials Secret. Together with the username and the
-// password they are the whole rotation state: nothing is kept in memory or in
-// status, so a restarted operator resumes from what the Secret says.
+// password they are the rotation state: nothing is kept in memory, so a
+// restarted operator resumes from what the Secret says. Status is read in one
+// case only, when the Secret is lost while both login roles are open
+// (rebuildLoginRole).
 const (
 	// annotationRotatedAt is when the active credential was issued.
 	annotationRotatedAt = "pgtenant.dev/rotated-at"

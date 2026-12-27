@@ -25,15 +25,19 @@ the catalogs and issues only the statements that are missing
   missing and revoke what is extra.
 
 Nothing is kept in memory between two passes. The rotation state is read from
-the credentials Secret (ADR 0002). `status` is output only, with one
-exception: it is used to classify a change, never to decide whether to make
-it. A difference found in PostgreSQL is counted as drift
-(`pgtenant_drift_repairs_total`, event `DriftRepaired`) when the current
-`metadata.generation` had already been applied once
-(`status.syncedGeneration`). Otherwise it is initial provisioning or the
-effect of a spec change. The `Synced` condition is not used for this: it
-turns `False` on any failed pass, and drift that appears during an outage
-would then go uncounted.
+the credentials Secret (ADR 0002). `status` is output, with two exceptions:
+
+- `status.syncedGeneration` classifies a change, it never decides whether to
+  make it. A difference found in PostgreSQL is counted as drift
+  (`pgtenant_drift_repairs_total`, event `DriftRepaired`) when the current
+  `metadata.generation` had already been applied once. Otherwise it is
+  initial provisioning or the effect of a spec change.
+- `status.activeUsername` chooses the login role of a credential that
+  replaces a lost Secret, when both login roles are open and PostgreSQL
+  cannot tell which one was published last (ADR 0002).
+
+For the first one, the `Synced` condition is not used: it turns `False` on any
+failed pass, and drift that appears during an outage would then go uncounted.
 
 Because the informer cache can lag behind the operator's own status write,
 `getFresh` re-reads the object from the API server when the cached copy does
@@ -45,8 +49,11 @@ A healthy resource is reconciled again every `--resync-interval` (default 1m).
 ## Consequences
 
 - A crash between "role created" and "Secret written" converges: the next
-  pass finds the roles, finds no usable Secret, sets a new password on the
-  login role and writes the Secret. Proven by "converges after a crash
+  pass finds no usable Secret and the first login role (`_a`) open, with a
+  password that was never published. It cannot tell that role from one in
+  use, so it issues the credential on the second login role (`_b`) and writes
+  the Secret; `_a` stays open for the grace period and is then closed.
+  Proven by "converges after a crash
   between role creation and Secret write" in
   `internal/controller/failure_test.go`.
 - Manual changes are repaired within one resync interval, not instantly:
@@ -64,4 +71,5 @@ A healthy resource is reconciled again every `--resync-interval` (default 1m).
   the refused one drops nothing when deleted. Two namespaces, or two
   `PostgresServer` objects, pointing at the same server are not detected.
 - One decision reads status instead of PostgreSQL: which login role to use
-  when a Secret is lost while both login roles are open (ADR 0002).
+  when a Secret is lost while both login roles are open (ADR 0002). A stale
+  status then costs the holder of the lost credential its grace period.
