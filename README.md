@@ -11,10 +11,10 @@ A Kubernetes operator, written in Go, that provisions databases, roles and grant
 - **Credentials.** Each `DatabaseRole` gets a Secret with the keys `username`, `password`, `host`, `port`, `database` and `uri`.
 - **Rotation.** Two login roles (`<roleName>_a`, `<roleName>_b`) behind one `NOLOGIN` group role that holds the grants. The new password is set on the login role that is not in the Secret, then the Secret is switched. The previous login role keeps working for `spec.rotation.gracePeriod` (default 5m), then is set to `NOLOGIN`. Open sessions are not terminated. On a schedule (`spec.rotation.interval`) or on demand (annotation).
 - **Drift repair.** Passwords, role attributes, memberships, database and schema privileges, privileges handed back to PUBLIC, a dropped database and a deleted Secret are put back. Each repair increments `pgtenant_drift_repairs_total{kind,type}`; each pass that repairs something emits one `DriftRepaired` event.
-- **Deletion.** `deletionPolicy: Retain` (default) or `Drop`. `Drop` waits while the database has a connection, or while the role has a session or owns objects; in those cases nothing is changed. `DROP DATABASE ... WITH (FORCE)` and `DROP OWNED` are never issued.
+- **Deletion.** `deletionPolicy: Retain` (default) or `Drop`. `Drop` waits while the database has a connection, or while the role has a session or owns objects. A refusal at the first checks changes nothing; a role refused later waits with its logins closed (see Deletion under limits). `DROP DATABASE ... WITH (FORCE)` and `DROP OWNED` are never issued.
 - **Validation.** CEL and schema rules in the CRDs (identifier pattern, reserved names, rotation bounds); a validating webhook refuses changes to immutable fields.
 - **Status.** `Ready` and `Synced` conditions on `Database` and `DatabaseRole`, `Ready` on `PostgresServer`, all with `observedGeneration`. No secret material in status, events or logs.
-- **Operations.** Leader election, per-resource exponential backoff, a 30s deadline on the PostgreSQL work of a pass, Prometheus metrics, Helm chart, Grafana dashboard.
+- **Operations.** Leader election, per-resource exponential backoff, a 30s deadline on the work of a pass, Prometheus metrics, Helm chart, Grafana dashboard.
 
 ## Architecture
 
@@ -43,7 +43,7 @@ make demo-clean  # deletes the kind cluster
 
 ## What you see
 
-Excerpt of a real run, complete output in [`docs/demo-output.txt`](docs/demo-output.txt).
+Excerpt of a real run, complete output in [`docs/demo-output.txt`](docs/demo-output.txt). The output was captured at commit `1407b44` and not regenerated for the commits after it.
 
 ```text
 ==> 4/5 Manual drift: escalate the role and change its password by hand
@@ -138,7 +138,7 @@ The envtest suite (`internal/controller/*_test.go`) runs the controllers against
 
 | Failure | What the operator does | Test that proves it |
 | --- | --- | --- |
-| Crash between role creation and Secret write | The next manager finds the roles, sets a new password, writes the Secret | "converges after a crash between role creation and Secret write" (`failure_test.go`) |
+| Crash between role creation and Secret write | The next manager finds `_a` open with a password nobody received, so it issues the credential on `_b` and writes the Secret; `_a` is closed after the grace period | "converges after a crash between role creation and Secret write" (`failure_test.go`) |
 | Crash in the middle of a rotation | The Secret still holds the previous credential, which still logs in; the next manager completes the rotation | "converges after a crash in the middle of a rotation, without ever invalidating the Secret" (`failure_test.go`) |
 | Leader killed mid-reconcile | The standby takes the lease once it expires and finishes the work | "hands over to another replica when the leader is killed mid-reconcile" (`failure_test.go`); "converges when the leader is killed while it reconciles" (`e2e_test.go`) |
 | Password changed by hand | Detects the refused login, sets the verifier again from the Secret | "repairs manual drift": "a password changed by hand" (`databaserole_controller_test.go`); "repairs manual drift and counts it" (`e2e_test.go`) |
@@ -150,15 +150,16 @@ The envtest suite (`internal/controller/*_test.go`) runs the controllers against
 | Secret deleted | Recreates it on the other login role; the lost credential keeps its grace period | "recreates a deleted Secret on the other login role, keeping the lost credential valid" (`databaserole_controller_test.go`) |
 | Secret deleted during the grace period of a rotation | Recreates it on the older login role; the lost credential keeps its grace period | "rebuilds a Secret deleted during the grace period on the older login role, keeping the lost credential valid" (`rotation_test.go`) |
 | Rotation with a connected client | Open session untouched; old credential valid for the grace period, refused after it | "keeps a connected client working through a forced rotation" (`rotation_test.go`); "rotates the credential while a client stays connected" (`e2e_test.go`) |
-| Second forced rotation during the grace period of the first | Postponed to the end of the grace period (`RotationDeferred`); both credentials keep working | "postpones a second forced rotation until the grace period of the first is over" (`rotation_test.go`) |
-| A statement never returns (lock held by another session) | The pass is cut after its deadline, reason `ServerUnreachable`; other resources are still reconciled | "gives up on a statement that hangs, without holding up the other resources" (`databaserole_controller_test.go`) |
+| Second forced rotation during the grace period of the first | Postponed to the end of the grace period, with one `RotationDeferred` event per request; both credentials keep working | "postpones a second forced rotation until the grace period of the first is over" (`rotation_test.go`) |
+| A statement never returns (lock held by another session) | The pass is cut after its deadline, reason `ServerUnreachable`, message "the pass did not finish within ..."; other resources are still reconciled | "gives up on a statement that hangs, without holding up the other resources" (`databaserole_controller_test.go`) |
 | PostgreSQL unreachable | `Synced=False`, `Ready=Unknown`, reason `ServerUnreachable`; exponential backoff; Secret left alone; recovers | "backs off while PostgreSQL is unreachable and recovers when it returns" (`failure_test.go`); "backs off while PostgreSQL is down and recovers when it is back" (`e2e_test.go`) |
 | Database deleted with `Drop` while in use | Not dropped; reason `ActiveConnections`; dropped once the sessions are closed | "refuses to drop a database with active connections and says why" (`database_controller_test.go`); "refuses to drop a database in use, then drops it once free" (`e2e_test.go`) |
 | Role deleted with `Drop` while it has a session or owns objects | Nothing is revoked or dropped, the credential still works; reason `ActiveConnections` or `RoleOwnsObjects` | "drops the roles with deletionPolicy Drop, but not while a session is open", "does not drop a role that owns tenant data, and says why" (`databaserole_controller_test.go`) |
 | Role deleted with `Drop` while a login role owns objects | Nothing is revoked or dropped; reason `RoleOwnsObjects` | "does not drop while a login role owns objects, and revokes nothing" (`databaserole_controller_test.go`) |
 | Role deleted with `Drop` while it holds privileges the operator did not grant | Waits with reason `RoleOwnsObjects`, logins already closed; dropped once they are revoked | "waits, with its logins closed, while the role holds privileges the operator did not grant" (`databaserole_controller_test.go`) |
 | Session opened while a role is being dropped | Logins are closed before the session count that allows the drop | "closes logins before the session count that allows a drop" (`databaserole_controller_test.go`), which tests the SQL step, not a forced race |
-| Two objects claim the same database or role name | The older one keeps it; the other reports `NameConflict` / `RoleNameConflict` and drops nothing when deleted | "refuses a second Database for the same database, and does not let it drop the first one's" (`database_controller_test.go`); "refuses a roleName that overlaps the login roles of another DatabaseRole" (`databaserole_controller_test.go`) |
+| Two objects claim the same database or role name | The older one keeps it; the other reports `NameConflict` / `RoleNameConflict`, drops nothing when deleted and is released without contacting PostgreSQL | "refuses a second Database for the same database, and does not let it drop the first one's" (`database_controller_test.go`); "refuses a roleName that overlaps the login roles of another DatabaseRole" (`databaserole_controller_test.go`); "releases a DatabaseRole refused for a name conflict while PostgreSQL is unreachable" (`failure_test.go`) |
+| Admin Secret missing | `Synced=False`, reason `AdminSecretError`, retried every 10s; syncs once the Secret exists | "waits for an admin Secret that does not exist yet" (`database_controller_test.go`) |
 | Wrong `sslMode` | `Ready=False`, reason `TLSError`, no backoff as for an outage | "reports a TLS failure as a configuration error, not as an outage" (`database_controller_test.go`) |
 | Tenant creates its own schema | Its owner privileges are not treated as extra grants | "leaves schemas created by the tenant alone" (`databaserole_controller_test.go`) |
 | `roleName` equal to the operator's admin role | Refused, reason `RoleNameConflict`; the admin role is not altered, and the object is released when deleted, also with `Drop` | "refuses a roleName that collides with the operator's own admin role" (`databaserole_controller_test.go`) |
@@ -186,6 +187,7 @@ Never run in production. One API version, `v1alpha1`; no CRD version upgrade has
 - Grants stop at database level (`CONNECT` always, `CREATE`, `TEMPORARY`) and schema level (`USAGE`, `CREATE`). No table-level grants, no default privileges. Schemas must already exist.
 - Memberships are repaired in one direction: a tenant role added to another role is removed from it; another role added to a tenant's group role is not detected.
 - TLS is limited to `sslMode`; there is no field for a CA certificate or a client certificate. `verify-ca` and `verify-full` therefore check the server certificate against the trust store of the operator image, which works only for a publicly trusted CA; not tested.
+- A server without TLS is recognised by the text of the driver's error ("server refused TLS connection", `IsTLSFailure` in `internal/postgres/conn.go`); pgx has no typed error for it. The unit test builds that text itself, so it would not notice a pgx release that rewords it; the envtest case "reports a TLS failure as a configuration error, not as an outage" would. With a different wording the failure is reported as `ServerUnreachable` instead of `TLSError`.
 - A server that refuses the operator's login as the tenant role (`pg_hba.conf`) is reported as `LoginRejected`; that path has a unit test of the error classification only.
 - Database connections held by autovacuum workers are not counted as active; this filter has no test.
 
@@ -199,7 +201,8 @@ Never run in production. One API version, `v1alpha1`; no CRD version upgrade has
 - Drift in PostgreSQL is found at the resync interval (`--resync-interval`, default 1m), not instantly. A deleted Secret is the exception: it is watched.
 - While PostgreSQL is down, retries back off up to 5m per resource, so recovery can be noticed up to 5m late.
 - A rotation forced during the grace period of the previous one is postponed to its end.
-- The PostgreSQL work of a pass is cut after 30s and retried with backoff, reported as `ServerUnreachable`. The deadline is not configurable: a statement that legitimately needs longer never completes.
+- The work of a pass is cut after 30s and retried with backoff, reported as `ServerUnreachable` with the message "the pass did not finish within 30s". The deadline covers the PostgreSQL statements and the Kubernetes API calls made between them, so that reason is also reported when the API server was the slow part. A pass cut this way is counted in `pgtenant_postgres_connect_failures_total` only if it was cut while opening a connection. The deadline is not configurable: a statement that legitimately needs longer never completes, and each retry can hold the worker for another 30s.
+- The name conflict check lists every object of the kind in the namespace at every pass, from the informer cache: a resync round over n objects of one namespace compares n² pairs. Not measured.
 - One worker per controller and no connection pool. Connections are opened per pass and closed at the end: one for a `Database`, up to three for a `DatabaseRole`, including one login with the tenant credential to detect password drift. Not measured beyond a handful of objects.
 
 **Packaging**
