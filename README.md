@@ -199,6 +199,7 @@ Never run in production. One API version, `v1alpha1`; no CRD version upgrade has
 - Drift in PostgreSQL is found at the resync interval (`--resync-interval`, default 1m), not instantly. A deleted Secret is the exception: it is watched.
 - While PostgreSQL is down, retries back off up to 5m per resource, so recovery can be noticed up to 5m late.
 - A rotation forced during the grace period of the previous one is postponed to its end.
+- The PostgreSQL work of a pass is cut after 30s and retried with backoff, reported as `ServerUnreachable`. The deadline is not configurable: a statement that legitimately needs longer never completes.
 - One worker per controller and no connection pool. Connections are opened per pass and closed at the end: one for a `Database`, up to three for a `DatabaseRole`, including one login with the tenant credential to detect password drift. Not measured beyond a handful of objects.
 
 **Packaging**
