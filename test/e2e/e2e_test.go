@@ -180,7 +180,11 @@ var _ = Describe("pgtenant-operator on kind", Ordered, func() {
 		expectSynced(resources...)
 		for i := range 6 {
 			name := fmt.Sprintf("tenant%d", i)
-			Expect(login(name)).To(Equal(name + "_a"))
+			// Which login role holds the credential depends on where the kill
+			// landed: a leader killed after opening "_a" and before writing
+			// the Secret leaves "_a" open with a password nobody has, and the
+			// next leader issues the credential on "_b" (see ADR 0001).
+			Expect(login(name)).To(BeElementOf(name+"_a", name+"_b"))
 		}
 		kubectl("rollout", "status", "-n", operatorNamespace, "deploy/"+operatorRelease, "--timeout=120s")
 	})
