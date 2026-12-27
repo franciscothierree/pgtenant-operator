@@ -1,7 +1,6 @@
 # Output of `make demo` on 2026-12-27 (kind v0.33.0, Kubernetes v1.37.0, PostgreSQL 18, Apple M1 with Colima).
-# The kind cluster already existed and the operator was running from an earlier run of the demo, so the two
-# counters read 2 where a first run shows 1. The docker build log that precedes these lines is left out;
-# nothing else is edited.
+# The kind cluster already existed, with nothing installed in it. The docker build log that precedes these
+# lines is left out; nothing else is edited.
 hack/kind-load.sh pgtenant pgtenant-operator:dev postgres:18-alpine
 loaded pgtenant-operator:dev (kind load)
 loaded postgres:18-alpine (containerd import)
@@ -12,7 +11,7 @@ helm release 'postgres' installed in namespace demo
 helm release 'pgtenant-operator' installed in namespace pgtenant-system (resync every 10s for the demo)
 $ kubectl --context kind-pgtenant get pods -n pgtenant-system
 NAME                                 READY   STATUS    RESTARTS   AGE
-pgtenant-operator-5dbfff6999-sk6bm   1/1     Running   0          5m14s
+pgtenant-operator-5dbfff6999-z7zsk   1/1     Running   0          7s
 
 ==> 2/5 Declare a database and a tenant role
 $ kubectl --context kind-pgtenant apply -f config/samples/pgtenant_v1alpha1_postgresserver.yaml -f config/samples/pgtenant_v1alpha1_database.yaml -f config/samples/pgtenant_v1alpha1_databaserole.yaml
@@ -21,13 +20,13 @@ database.pgtenant.dev/orders created
 databaserole.pgtenant.dev/orders-app created
 $ kubectl --context kind-pgtenant get postgresservers,databases,databaseroles -n demo
 NAME                               HOST                VERSION   READY   AGE
-postgresserver.pgtenant.dev/main   postgres.demo.svc   18.7      True    3s
+postgresserver.pgtenant.dev/main   postgres.demo.svc   18.7      True    0s
 
 NAME                           DATABASE   SERVER   POLICY   READY   SYNCED   AGE
-database.pgtenant.dev/orders   orders     main     Drop     True    True     3s
+database.pgtenant.dev/orders   orders     main     Drop     True    True     0s
 
 NAME                                   ROLE     DATABASE   ACTIVE     READY   SYNCED   LAST-ROTATION   AGE
-databaserole.pgtenant.dev/orders-app   orders   orders     orders_a   True    True     1s              3s
+databaserole.pgtenant.dev/orders-app   orders   orders     orders_a   True    True     0s              0s
 
 What the operator created in PostgreSQL:
 orders  login=false
@@ -44,12 +43,12 @@ Keys of the generated Secret (values not shown):
 $ kubectl --context kind-pgtenant apply -f config/samples/client.yaml
 deployment.apps/orders-client created
 reconnect container (a new connection every second):
-11:12:54 ok   login=orders_a row=3
-11:12:56 ok   login=orders_a row=4
-11:12:57 ok   login=orders_a row=5
+11:24:58 ok   login=orders_a row=3
+11:24:59 ok   login=orders_a row=4
+11:25:00 ok   login=orders_a row=5
 session container (one long-lived connection):
-11:12:54 ok   login=orders_a backend_pid=139
-11:12:56 ok   login=orders_a backend_pid=139
+11:24:58 ok   login=orders_a backend_pid=153
+11:25:00 ok   login=orders_a backend_pid=153
 
 ==> 4/5 Manual drift: escalate the role and change its password by hand
 postgres=# ALTER ROLE orders SUPERUSER; ALTER ROLE orders_a PASSWORD 'changed-by-hand';
@@ -57,41 +56,41 @@ before repair: orders superuser=true
 after repair:  orders superuser=false
 $ kubectl --context kind-pgtenant get events -n demo --field-selector reason=DriftRepaired -o custom-columns=KIND:.involvedObject.kind,NAME:.involvedObject.name,REASON:.reason,MESSAGE:.message
 KIND           NAME         REASON          MESSAGE
-DatabaseRole   orders-app   DriftRepaired   PostgreSQL was changed outside the operator; repaired: role
+DatabaseRole   orders-app   DriftRepaired   PostgreSQL was changed outside the operator; repaired: role, password
 drift counter exposed to Prometheus:
-pgtenant_drift_repairs_total{kind="DatabaseRole",type="password"} 2
-pgtenant_drift_repairs_total{kind="DatabaseRole",type="role"} 2
+pgtenant_drift_repairs_total{kind="DatabaseRole",type="password"} 1
+pgtenant_drift_repairs_total{kind="DatabaseRole",type="role"} 1
 the client during the drift (logins fail between the change and the repair, the open session does not notice):
-11:12:58 FAIL psql: error: connection to server at "postgres.demo.svc" (10.96.189.159), port 5432 failed: FATAL:  password authentication failed for user "orders_a"
-  ... 3 failed attempt(s) in total
-11:13:05 ok   login=orders_a row=9
-11:13:05 ok   login=orders_a backend_pid=139
+11:25:01 FAIL psql: error: connection to server at "postgres.demo.svc" (10.96.162.54), port 5432 failed: FATAL:  password authentication failed for user "orders_a"
+  ... 4 failed attempt(s) in total
+11:25:08 ok   login=orders_a row=9
+11:25:08 ok   login=orders_a backend_pid=153
 
 ==> 5/5 Force a credential rotation while the client is connected
 Secret holds: orders_a
-$ kubectl --context kind-pgtenant annotate databaserole orders-app -n demo pgtenant.dev/rotate=1798369986 --overwrite
+$ kubectl --context kind-pgtenant annotate databaserole orders-app -n demo pgtenant.dev/rotate=1798370709 --overwrite
 databaserole.pgtenant.dev/orders-app annotated
 Secret holds: orders_b
 $ kubectl --context kind-pgtenant get databaserole orders-app -n demo
 NAME         ROLE     DATABASE   ACTIVE     READY   SYNCED   LAST-ROTATION   AGE
-orders-app   orders   orders     orders_b   True    True     3s              22s
+orders-app   orders   orders     orders_b   True    True     2s              18s
 $ kubectl --context kind-pgtenant get events -n demo --field-selector reason=CredentialRotated -o custom-columns=REASON:.reason,MESSAGE:.message
 REASON              MESSAGE
 CredentialRotated   forced rotation: Secret "orders-db-credentials" now holds login role "orders_b"; "orders_a" stays valid for 5m0s
 
 Waiting for the kubelet to refresh the Secret mounted in the client pod (this can take a minute or two)...
 reconnect container around the switch:
-11:14:03 ok   login=orders_a row=64
-11:14:04 ok   login=orders_a row=65
-11:14:05 ok   login=orders_b row=66
-11:14:06 ok   login=orders_b row=67
-11:14:07 ok   login=orders_b row=68
-connection attempts since the rotation: 61, failed: 0
+11:26:22 ok   login=orders_a row=76
+11:26:23 ok   login=orders_a row=77
+11:26:24 ok   login=orders_b row=78
+11:26:25 ok   login=orders_b row=79
+11:26:26 ok   login=orders_b row=80
+connection attempts since the rotation: 74, failed: 0
 session container, same connection as before the rotation:
-11:14:07 ok   login=orders_a backend_pid=139
-11:14:09 ok   login=orders_a backend_pid=139
+11:26:27 ok   login=orders_a backend_pid=153
+11:26:29 ok   login=orders_a backend_pid=153
 rotation counter exposed to Prometheus:
-pgtenant_credential_rotations_total{trigger="forced"} 2
+pgtenant_credential_rotations_total{trigger="forced"} 1
 
 ==> Done
 The cluster is still running. Things to try:

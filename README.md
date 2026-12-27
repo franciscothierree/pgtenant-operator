@@ -40,7 +40,7 @@ make demo-clean  # deletes the kind cluster
 
 ## What you see
 
-Excerpt of a real run, complete output in [`docs/demo-output.txt`](docs/demo-output.txt). The counters read 2 because the operator had already run the scenario once.
+Excerpt of a real run, complete output in [`docs/demo-output.txt`](docs/demo-output.txt).
 
 ```text
 ==> 4/5 Manual drift: escalate the role and change its password by hand
@@ -48,15 +48,15 @@ postgres=# ALTER ROLE orders SUPERUSER; ALTER ROLE orders_a PASSWORD 'changed-by
 before repair: orders superuser=true
 after repair:  orders superuser=false
 KIND           NAME         REASON          MESSAGE
-DatabaseRole   orders-app   DriftRepaired   PostgreSQL was changed outside the operator; repaired: role
+DatabaseRole   orders-app   DriftRepaired   PostgreSQL was changed outside the operator; repaired: role, password
 drift counter exposed to Prometheus:
-pgtenant_drift_repairs_total{kind="DatabaseRole",type="password"} 2
-pgtenant_drift_repairs_total{kind="DatabaseRole",type="role"} 2
+pgtenant_drift_repairs_total{kind="DatabaseRole",type="password"} 1
+pgtenant_drift_repairs_total{kind="DatabaseRole",type="role"} 1
 the client during the drift (logins fail between the change and the repair, the open session does not notice):
-11:12:58 FAIL psql: error: connection to server at "postgres.demo.svc" (10.96.189.159), port 5432 failed: FATAL:  password authentication failed for user "orders_a"
-  ... 3 failed attempt(s) in total
-11:13:05 ok   login=orders_a row=9
-11:13:05 ok   login=orders_a backend_pid=139
+11:25:01 FAIL psql: error: connection to server at "postgres.demo.svc" (10.96.162.54), port 5432 failed: FATAL:  password authentication failed for user "orders_a"
+  ... 4 failed attempt(s) in total
+11:25:08 ok   login=orders_a row=9
+11:25:08 ok   login=orders_a backend_pid=153
 
 ==> 5/5 Force a credential rotation while the client is connected
 Secret holds: orders_a
@@ -66,13 +66,13 @@ REASON              MESSAGE
 CredentialRotated   forced rotation: Secret "orders-db-credentials" now holds login role "orders_b"; "orders_a" stays valid for 5m0s
 
 reconnect container around the switch:
-11:14:04 ok   login=orders_a row=65
-11:14:05 ok   login=orders_b row=66
-connection attempts since the rotation: 61, failed: 0
+11:26:23 ok   login=orders_a row=77
+11:26:24 ok   login=orders_b row=78
+connection attempts since the rotation: 74, failed: 0
 session container, same connection as before the rotation:
-11:14:09 ok   login=orders_a backend_pid=139
+11:26:29 ok   login=orders_a backend_pid=153
 rotation counter exposed to Prometheus:
-pgtenant_credential_rotations_total{trigger="forced"} 2
+pgtenant_credential_rotations_total{trigger="forced"} 1
 ```
 
 ## Example
