@@ -58,7 +58,7 @@ func (c *Conn) RoleState(ctx context.Context, name string) (RoleState, error) {
 	const query = `
 SELECT r.rolcanlogin, r.rolsuper, r.rolcreatedb, r.rolcreaterole, r.rolreplication, r.rolbypassrls,
        r.rolconnlimit <> -1 OR (r.rolvaliduntil IS NOT NULL AND r.rolvaliduntil <> 'infinity'),
-       coalesce((SELECT array_agg(g.rolname::text)
+       coalesce((SELECT array_agg(DISTINCT g.rolname::text)
                  FROM pg_auth_members AS m JOIN pg_roles AS g ON g.oid = m.roleid
                  WHERE m.member = r.oid), '{}'),
        coalesce(r.rolconfig, '{}')
@@ -97,14 +97,16 @@ WHERE r.rolname = $1`
 }
 
 // Matches reports whether the observed role already has the desired shape.
+// Memberships are compared exactly: a tenant role that was also made a member
+// of pg_read_all_data, or of another tenant's group, does not match.
 func (s RoleState) Matches(spec RoleSpec) bool {
 	if !s.Exists || s.Login != spec.Login || len(s.Elevated) > 0 || s.Restricted {
 		return false
 	}
 	if spec.MemberOf == "" {
-		return true
+		return len(s.MemberOf) == 0
 	}
-	return slices.Contains(s.MemberOf, spec.MemberOf) && s.SessionRole == spec.MemberOf
+	return len(s.MemberOf) == 1 && s.MemberOf[0] == spec.MemberOf && s.SessionRole == spec.MemberOf
 }
 
 // EnsureRole creates the role or alters whatever differs from spec. It reads
@@ -137,6 +139,9 @@ func (c *Conn) EnsureRole(ctx context.Context, spec RoleSpec) (changed bool, err
 		}
 	}
 
+	if err := c.revokeOtherMemberships(ctx, spec.Name, spec.MemberOf); err != nil {
+		return false, err
+	}
 	if spec.MemberOf != "" {
 		group := quoteIdent(spec.MemberOf)
 		if !slices.Contains(state.MemberOf, spec.MemberOf) {
@@ -153,6 +158,43 @@ func (c *Conn) EnsureRole(ctx context.Context, spec RoleSpec) (changed bool, err
 		}
 	}
 	return true, nil
+}
+
+// revokeOtherMemberships removes the role from every group except keep. Each
+// membership is revoked on behalf of whoever granted it, which is the only
+// way to remove a grant made by another role.
+func (c *Conn) revokeOtherMemberships(ctx context.Context, role, keep string) error {
+	const query = `
+SELECT g.rolname::text, grantor.rolname::text
+FROM pg_auth_members AS m
+JOIN pg_roles AS r ON r.oid = m.member
+JOIN pg_roles AS g ON g.oid = m.roleid
+JOIN pg_roles AS grantor ON grantor.oid = m.grantor
+WHERE r.rolname = $1 AND g.rolname <> $2`
+
+	rows, err := c.conn.Query(ctx, query, role, keep)
+	if err != nil {
+		return err
+	}
+	var revokes []string
+	for rows.Next() {
+		var group, grantor string
+		if err := rows.Scan(&group, &grantor); err != nil {
+			rows.Close()
+			return err
+		}
+		revokes = append(revokes,
+			"REVOKE "+quoteIdent(group)+" FROM "+quoteIdent(role)+" GRANTED BY "+quoteIdent(grantor))
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, stmt := range revokes {
+		if _, err := c.conn.Exec(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SetPassword stores a SCRAM-SHA-256 verifier for the role. The clear-text
@@ -181,9 +223,38 @@ func (c *Conn) ActiveSessions(ctx context.Context, roles ...string) (int, error)
 	return count, err
 }
 
-// DropRole drops the role if it exists. A role that still owns objects is
-// left alone and ErrRoleOwnsObjects is returned: the operator never destroys
-// tenant data as a side effect of removing a role.
+// CloseLogins forbids new sessions for the roles that exist among the given
+// ones, then counts the sessions they still have. A result of zero therefore
+// stays zero: nothing can log in after the count.
+func (c *Conn) CloseLogins(ctx context.Context, roles ...string) (int, error) {
+	for _, role := range roles {
+		_, err := c.conn.Exec(ctx, "ALTER ROLE "+quoteIdent(role)+" WITH NOLOGIN")
+		if err != nil && !hasCode(err, codeUndefinedObject) {
+			return 0, err
+		}
+	}
+	return c.ActiveSessions(ctx, roles...)
+}
+
+// RoleDependencies counts what still ties the given roles to objects of any
+// database of the server: objects they own, and privileges they were granted.
+// DROP ROLE fails while either is non-zero.
+func (c *Conn) RoleDependencies(ctx context.Context, roles ...string) (owned, privileges int, err error) {
+	const query = `
+SELECT count(*) FILTER (WHERE d.deptype = 'o'), count(*) FILTER (WHERE d.deptype = 'a')
+FROM pg_shdepend AS d
+JOIN pg_roles AS r ON r.oid = d.refobjid
+WHERE d.refclassid = 'pg_authid'::regclass AND r.rolname = ANY($1)`
+
+	err = c.conn.QueryRow(ctx, query, roles).Scan(&owned, &privileges)
+	return owned, privileges, err
+}
+
+// DropRole drops the role if it exists. A role that still owns objects or
+// holds privileges is left alone and ErrRoleOwnsObjects is returned: the
+// operator never destroys tenant data as a side effect of removing a role.
+// Callers check RoleDependencies first; the error covers what appears in
+// between.
 func (c *Conn) DropRole(ctx context.Context, name string) error {
 	_, err := c.conn.Exec(ctx, "DROP ROLE IF EXISTS "+quoteIdent(name))
 	if hasCode(err, codeDependentObjects) {

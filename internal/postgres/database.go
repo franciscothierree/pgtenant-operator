@@ -27,10 +27,13 @@ var ErrDatabaseInUse = errors.New("database has active connections")
 // DatabaseState is what the catalogs say about one database.
 type DatabaseState struct {
 	Exists bool
-	// PublicConnect is true when the PUBLIC pseudo-role may connect, which is
-	// the PostgreSQL default and defeats tenant isolation.
-	PublicConnect bool
-	// ActiveConnections counts the sessions connected to the database.
+	// PublicAccess is true when the PUBLIC pseudo-role holds any privilege on
+	// the database. PostgreSQL grants it CONNECT and TEMPORARY by default,
+	// which defeats tenant isolation.
+	PublicAccess bool
+	// ActiveConnections counts the backends connected to the database that
+	// make DROP DATABASE fail. Autovacuum workers are left out: PostgreSQL
+	// stops them itself.
 	ActiveConnections int
 }
 
@@ -40,8 +43,9 @@ func (c *Conn) DatabaseState(ctx context.Context, name string) (DatabaseState, e
 SELECT EXISTS (
          SELECT 1
          FROM aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) AS acl
-         WHERE acl.grantee = 0 AND acl.privilege_type = 'CONNECT'),
-       (SELECT count(*) FROM pg_stat_activity AS a WHERE a.datname = d.datname)
+         WHERE acl.grantee = 0),
+       (SELECT count(*) FROM pg_stat_activity AS a
+        WHERE a.datname = d.datname AND a.backend_type <> 'autovacuum worker')
 FROM pg_database AS d
 WHERE d.datname = $1`
 
@@ -53,7 +57,7 @@ WHERE d.datname = $1`
 	defer rows.Close()
 	if rows.Next() {
 		state.Exists = true
-		if err := rows.Scan(&state.PublicConnect, &state.ActiveConnections); err != nil {
+		if err := rows.Scan(&state.PublicAccess, &state.ActiveConnections); err != nil {
 			return state, err
 		}
 	}
@@ -70,9 +74,10 @@ func (c *Conn) CreateDatabase(ctx context.Context, name string) error {
 	return err
 }
 
-// RevokePublicConnect removes the default right of every role to connect.
-func (c *Conn) RevokePublicConnect(ctx context.Context, name string) error {
-	_, err := c.conn.Exec(ctx, "REVOKE CONNECT ON DATABASE "+quoteIdent(name)+" FROM PUBLIC")
+// RevokePublicAccess removes the privileges every role has on the database
+// by default.
+func (c *Conn) RevokePublicAccess(ctx context.Context, name string) error {
+	_, err := c.conn.Exec(ctx, "REVOKE ALL ON DATABASE "+quoteIdent(name)+" FROM PUBLIC")
 	return err
 }
 

@@ -16,6 +16,8 @@ limitations under the License.
 package postgres
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"net"
@@ -108,6 +110,25 @@ func TestDiffPrivileges(t *testing.T) {
 	}
 }
 
+func TestIsTLSFailure(t *testing.T) {
+	for name, tt := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"no error":                {},
+		"server without TLS":      {err: errors.New("failed to connect: server refused TLS connection"), want: true},
+		"certificate not trusted": {err: &tls.CertificateVerificationError{Err: errors.New("unknown authority")}, want: true},
+		"not a TLS record":        {err: tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}, want: true},
+		"connection refused":      {err: &net.OpError{Op: "dial", Err: errors.New("connection refused")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := IsTLSFailure(tt.err); got != tt.want {
+				t.Errorf("IsTLSFailure() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestRoleStateMatches(t *testing.T) {
 	login := RoleSpec{Name: "app_a", Login: true, MemberOf: "app"}
 	good := RoleState{Exists: true, Login: true, MemberOf: []string{"app"}, SessionRole: "app"}
@@ -123,6 +144,7 @@ func TestRoleStateMatches(t *testing.T) {
 		{name: "superuser", mutate: func(s *RoleState) { s.Elevated = []string{"SUPERUSER"} }},
 		{name: "expiry set", mutate: func(s *RoleState) { s.Restricted = true }},
 		{name: "not a member", mutate: func(s *RoleState) { s.MemberOf = nil }},
+		{name: "member of another role too", mutate: func(s *RoleState) { s.MemberOf = []string{"app", "pg_read_all_data"} }},
 		{name: "does not switch to the group", mutate: func(s *RoleState) { s.SessionRole = "" }},
 	}
 	for _, tt := range tests {
@@ -139,17 +161,20 @@ func TestRoleStateMatches(t *testing.T) {
 func TestErrorClassification(t *testing.T) {
 	pgError := func(code string) error { return &pgconn.PgError{Code: code} }
 	tests := []struct {
-		name                     string
-		err                      error
-		unreachable, authFailure bool
+		name                                      string
+		err                                       error
+		unreachable, wrongPassword, loginRejected bool
 	}{
 		{name: "no error"},
 		{name: "connection refused", err: &net.OpError{Op: "dial", Err: errors.New("connection refused")}, unreachable: true},
 		{name: "server starting up", err: pgError("57P03"), unreachable: true},
 		{name: "too many connections", err: pgError("53300"), unreachable: true},
 		{name: "connection exception class", err: pgError("08006"), unreachable: true},
-		{name: "wrong password", err: pgError("28P01"), authFailure: true},
-		{name: "role may not log in", err: pgError("28000"), authFailure: true},
+		{name: "server without TLS", err: errors.New("failed to connect: server refused TLS connection")},
+		{name: "certificate not trusted", err: &tls.CertificateVerificationError{Err: errors.New("unknown authority")}},
+		{name: "reconciliation cancelled", err: context.Canceled},
+		{name: "wrong password", err: pgError("28P01"), wrongPassword: true},
+		{name: "no pg_hba.conf entry", err: pgError("28000"), loginRejected: true},
 		{name: "database does not exist", err: pgError("3D000")},
 	}
 	for _, tt := range tests {
@@ -157,8 +182,11 @@ func TestErrorClassification(t *testing.T) {
 			if got := IsUnreachable(tt.err); got != tt.unreachable {
 				t.Errorf("IsUnreachable() = %v, want %v", got, tt.unreachable)
 			}
-			if got := IsAuthFailure(tt.err); got != tt.authFailure {
-				t.Errorf("IsAuthFailure() = %v, want %v", got, tt.authFailure)
+			if got := IsWrongPassword(tt.err); got != tt.wrongPassword {
+				t.Errorf("IsWrongPassword() = %v, want %v", got, tt.wrongPassword)
+			}
+			if got := IsLoginRejected(tt.err); got != tt.loginRejected {
+				t.Errorf("IsLoginRejected() = %v, want %v", got, tt.loginRejected)
 			}
 		})
 	}

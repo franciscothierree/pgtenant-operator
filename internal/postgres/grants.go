@@ -21,15 +21,16 @@ import (
 	"strings"
 )
 
-// DatabasePrivileges returns the privileges the role holds on the database,
-// sorted.
+// DatabasePrivileges returns the privileges granted to the role on the
+// database, sorted. The implicit privileges of the database owner are not
+// grants and are left out.
 func (c *Conn) DatabasePrivileges(ctx context.Context, database, role string) ([]string, error) {
 	const query = `
 SELECT coalesce(array_agg(DISTINCT acl.privilege_type::text), '{}')
 FROM pg_database AS d
 CROSS JOIN LATERAL aclexplode(d.datacl) AS acl
 JOIN pg_roles AS r ON r.oid = acl.grantee
-WHERE d.datname = $1 AND r.rolname = $2`
+WHERE d.datname = $1 AND r.rolname = $2 AND acl.grantee <> d.datdba`
 
 	var privileges []string
 	err := c.conn.QueryRow(ctx, query, database, role).Scan(&privileges)
@@ -57,14 +58,16 @@ func (c *Conn) SchemaExists(ctx context.Context, schema string) (bool, error) {
 }
 
 // SchemaPrivileges returns, for every schema of the connected database on
-// which the role holds an explicit grant, the sorted list of privileges.
+// which the role was granted something, the sorted list of privileges.
+// Schemas the role owns are left out: an owner's entry in the ACL is not a
+// grant, and revoking it would lock a tenant out of a schema it created.
 func (c *Conn) SchemaPrivileges(ctx context.Context, role string) (map[string][]string, error) {
 	const query = `
 SELECT n.nspname::text, array_agg(DISTINCT acl.privilege_type::text)
 FROM pg_namespace AS n
 CROSS JOIN LATERAL aclexplode(n.nspacl) AS acl
 JOIN pg_roles AS r ON r.oid = acl.grantee
-WHERE r.rolname = $1
+WHERE r.rolname = $1 AND acl.grantee <> n.nspowner
 GROUP BY n.nspname`
 
 	rows, err := c.conn.Query(ctx, query, role)

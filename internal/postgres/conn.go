@@ -20,6 +20,7 @@ package postgres
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -44,6 +45,7 @@ const (
 	codeInvalidPassword      = "28P01"
 	codeDuplicateDatabase    = "42P04"
 	codeDuplicateObject      = "42710"
+	codeUndefinedObject      = "42704"
 	codeObjectInUse          = "55006"
 	codeDependentObjects     = "2BP01"
 	codeCannotConnectNow     = "57P03"
@@ -98,11 +100,6 @@ func (c *Conn) Close(ctx context.Context) {
 	_ = c.conn.Close(ctx)
 }
 
-// Ping checks that the connection is alive.
-func (c *Conn) Ping(ctx context.Context) error {
-	return c.conn.Ping(ctx)
-}
-
 // ServerVersion returns the server_version setting, for example "18.1".
 func (c *Conn) ServerVersion(ctx context.Context) (string, error) {
 	var version string
@@ -110,13 +107,14 @@ func (c *Conn) ServerVersion(ctx context.Context) (string, error) {
 	return version, err
 }
 
-// CheckLogin reports whether the given credentials authenticate against the
-// database. A rejected login returns (false, nil); any other failure is an
-// error.
+// CheckLogin reports whether the server accepts the password in cfg for the
+// database. Only a password mismatch returns (false, nil). Any other refusal,
+// for instance a pg_hba.conf rule (see IsLoginRejected), is an error: setting
+// the password again would not fix it.
 func CheckLogin(ctx context.Context, cfg Config, database string) (bool, error) {
 	conn, err := Connect(ctx, cfg, database)
 	if err != nil {
-		if IsAuthFailure(err) {
+		if IsWrongPassword(err) {
 			return false, nil
 		}
 		return false, err
@@ -125,23 +123,51 @@ func CheckLogin(ctx context.Context, cfg Config, database string) (bool, error) 
 	return true, nil
 }
 
-// IsAuthFailure reports whether the server refused the credentials.
-func IsAuthFailure(err error) bool {
-	return hasCode(err, codeInvalidPassword, codeInvalidAuthorization)
+// IsWrongPassword reports whether the server refused the password.
+func IsWrongPassword(err error) bool {
+	return hasCode(err, codeInvalidPassword)
+}
+
+// IsLoginRejected reports whether the server refused the login for a reason
+// other than the password: no matching pg_hba.conf entry, a reject rule, or a
+// role that may not log in.
+func IsLoginRejected(err error) bool {
+	return hasCode(err, codeInvalidAuthorization)
+}
+
+// IsTLSFailure reports whether the connection failed while negotiating TLS:
+// the server has no TLS, or its certificate was not accepted. The server is
+// reachable; the sslMode or the certificate is wrong, and retrying does not
+// help.
+func IsTLSFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.AlertError](err); ok {
+		return true
+	}
+	// pgconn reports a server without TLS with a plain error.
+	return strings.Contains(err.Error(), "server refused TLS connection")
 }
 
 // IsUnreachable reports whether err means the server could not be reached or
 // is not accepting connections, as opposed to refusing a statement.
 func IsUnreachable(err error) bool {
-	if err == nil {
+	if err == nil || IsTLSFailure(err) || errors.Is(err, context.Canceled) {
 		return false
 	}
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		return pgErr.Code == codeCannotConnectNow || pgErr.Code == codeTooManyConnections ||
-			pgErr.Code[:2] == "08"
+			strings.HasPrefix(pgErr.Code, "08")
 	}
-	// Anything that is not an answer from the server is a transport failure:
-	// refused connection, DNS error, timeout, connection reset.
+	// Anything else that is not an answer from the server is a transport
+	// failure: refused connection, DNS error, timeout, connection reset.
 	return true
 }
 

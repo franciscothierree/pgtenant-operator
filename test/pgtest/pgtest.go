@@ -30,14 +30,16 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-
-	"github.com/franciscothierree/pgtenant-operator/internal/postgres"
 )
 
 const (
 	defaultImage = "postgres:18-alpine"
 	// ImageEnv overrides the PostgreSQL image used by the tests.
 	ImageEnv = "PGTENANT_TEST_POSTGRES_IMAGE"
+
+	// containerLabel marks the containers started by this package, so that
+	// one left behind by an interrupted run can be removed by the next.
+	containerLabel = "pgtenant-operator-test=postgres"
 
 	adminUser    = "postgres"
 	startTimeout = 90 * time.Second
@@ -66,7 +68,8 @@ func Start(ctx context.Context) (*Server, error) {
 	}
 	server := &Server{Host: "127.0.0.1", User: adminUser, Password: hex.EncodeToString(secret)}
 
-	out, err := docker(ctx, "run", "--detach", "--rm",
+	removeLeftovers(ctx)
+	out, err := docker(ctx, "run", "--detach", "--rm", "--label", containerLabel,
 		"--env", "POSTGRES_PASSWORD="+server.Password,
 		"--publish", "127.0.0.1::5432",
 		image)
@@ -100,11 +103,6 @@ func (s *Server) Stop() {
 	_, _ = docker(context.Background(), "rm", "--force", "--volumes", s.containerID)
 }
 
-// Config returns the admin connection settings.
-func (s *Server) Config() postgres.Config {
-	return postgres.Config{Host: s.Host, Port: s.Port, User: s.User, Password: s.Password, SSLMode: "disable"}
-}
-
 // ConnString builds a connection string to the server for any user.
 func (s *Server) ConnString(user, password, database string) string {
 	return fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable&connect_timeout=5",
@@ -114,6 +112,16 @@ func (s *Server) ConnString(user, password, database string) string {
 // Connect opens an admin connection to the given database.
 func (s *Server) Connect(ctx context.Context, database string) (*pgx.Conn, error) {
 	return pgx.Connect(ctx, s.ConnString(s.User, s.Password, database))
+}
+
+// removeLeftovers deletes containers of a previous run that was killed before
+// it could clean up (a test timeout, Ctrl-C).
+func removeLeftovers(ctx context.Context) {
+	ids, err := docker(ctx, "ps", "--all", "--quiet", "--filter", "label="+containerLabel)
+	if err != nil || ids == "" {
+		return
+	}
+	_, _ = docker(ctx, append([]string{"rm", "--force", "--volumes"}, strings.Fields(ids)...)...)
 }
 
 func (s *Server) waitReady(ctx context.Context) error {
