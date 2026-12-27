@@ -56,10 +56,12 @@ type Options struct {
 	// unreachable.
 	BackoffBase time.Duration
 	BackoffMax  time.Duration
-	// PassTimeout bounds the PostgreSQL work of one pass. Each controller has
-	// one worker: without it, a statement that never returns (a lock held by
-	// someone else, a server that accepts connections and then stalls) would
-	// stop every other resource of the same kind.
+	// PassTimeout bounds the work of one pass: the PostgreSQL statements and
+	// the Kubernetes API calls made between them, not the status update that
+	// follows. Each controller has one worker: without it, a statement that
+	// never returns (a lock held by someone else, a server that accepts
+	// connections and then stalls) would stop every other resource of the
+	// same kind.
 	PassTimeout time.Duration
 	// Now returns the current time. Tests replace it to move the clock.
 	Now func() time.Time
@@ -190,21 +192,24 @@ func connect(ctx context.Context, controllerName string, cfg postgres.Config, da
 	return nil, fmt.Errorf("connecting to database %q: %w", database, err)
 }
 
-// withDeadline runs the PostgreSQL work of one pass under PassTimeout. Work
-// cut short by the deadline is reported like an unreachable server and retried
-// with backoff. The caller keeps its own context for the status update that
-// follows.
+// withDeadline runs the work of one pass under PassTimeout. Work cut short by
+// the deadline is retried with backoff under the reason ServerUnreachable,
+// the usual cause being a statement PostgreSQL does not answer. The deadline
+// also covers the Kubernetes API calls of the pass, so the message names the
+// pass and not the server. Such a pass is not counted in the connect failures
+// metric unless it was cut while opening a connection. The caller keeps its
+// own context for the status update that follows.
 func (b *base) withDeadline(ctx context.Context, work func(context.Context) error) error {
 	workCtx, cancel := context.WithTimeout(ctx, b.PassTimeout)
 	defer cancel()
 	err := work(workCtx)
 	if err != nil && errors.Is(workCtx.Err(), context.DeadlineExceeded) {
-		return &unreachableError{err: fmt.Errorf("PostgreSQL did not answer within %s: %w", b.PassTimeout, err)}
+		return &unreachableError{err: fmt.Errorf("the pass did not finish within %s: %w", b.PassTimeout, err)}
 	}
 	return err
 }
 
-// unreachable counts a transport failure and wraps it.
+// unreachable counts a failed connection attempt and wraps it.
 func unreachable(controllerName string, err error) error {
 	metrics.ConnectFailures.WithLabelValues(controllerName).Inc()
 	return &unreachableError{err: err}

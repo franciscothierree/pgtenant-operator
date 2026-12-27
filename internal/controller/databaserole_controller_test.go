@@ -445,7 +445,7 @@ var _ = Describe("DatabaseRole controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		synced := expectNotSynced(f.role, pgtenantv1alpha1.ReasonServerUnreachable)
-		Expect(synced.Message).To(ContainSubstring("did not answer within"))
+		Expect(synced.Message).To(ContainSubstring("the pass did not finish within"))
 
 		By("the worker is not stuck: drift on another tenant is still repaired")
 		execSQL("postgres", fmt.Sprintf(`ALTER ROLE %q CREATEDB`, other.role.Spec.RoleName))
