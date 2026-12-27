@@ -1,6 +1,6 @@
-# Output of `make demo` on 2026-12-27 (kind v0.33.0, Kubernetes v1.37.0, PostgreSQL 18, Apple M1 with Colima).
-# The kind cluster already existed, with nothing installed in it. The docker build log that precedes these
-# lines is left out; nothing else is edited.
+# Output of `make demo` on 2026-12-27 at commit 2f58bfd (kind v0.33.0, Kubernetes v1.37.0, PostgreSQL 18, Apple M1 with Colima).
+# The kind cluster already existed, left by the `make test-e2e` run that preceded it. The docker build log that
+# precedes these lines is left out and the terminal colour codes are removed; nothing else is edited.
 hack/kind-load.sh pgtenant pgtenant-operator:dev postgres:18-alpine
 loaded pgtenant-operator:dev (kind load)
 loaded postgres:18-alpine (containerd import)
@@ -11,7 +11,7 @@ helm release 'postgres' installed in namespace demo
 helm release 'pgtenant-operator' installed in namespace pgtenant-system (resync every 10s for the demo)
 $ kubectl --context kind-pgtenant get pods -n pgtenant-system
 NAME                                 READY   STATUS    RESTARTS   AGE
-pgtenant-operator-5dbfff6999-z7zsk   1/1     Running   0          7s
+pgtenant-operator-5dbfff6999-l5j67   1/1     Running   0          7s
 
 ==> 2/5 Declare a database and a tenant role
 $ kubectl --context kind-pgtenant apply -f config/samples/pgtenant_v1alpha1_postgresserver.yaml -f config/samples/pgtenant_v1alpha1_database.yaml -f config/samples/pgtenant_v1alpha1_databaserole.yaml
@@ -43,12 +43,12 @@ Keys of the generated Secret (values not shown):
 $ kubectl --context kind-pgtenant apply -f config/samples/client.yaml
 deployment.apps/orders-client created
 reconnect container (a new connection every second):
-11:24:58 ok   login=orders_a row=3
-11:24:59 ok   login=orders_a row=4
-11:25:00 ok   login=orders_a row=5
+18:28:17 ok   login=orders_a row=3
+18:28:18 ok   login=orders_a row=4
+18:28:19 ok   login=orders_a row=5
 session container (one long-lived connection):
-11:24:58 ok   login=orders_a backend_pid=153
-11:25:00 ok   login=orders_a backend_pid=153
+18:28:17 ok   login=orders_a backend_pid=148
+18:28:19 ok   login=orders_a backend_pid=148
 
 ==> 4/5 Manual drift: escalate the role and change its password by hand
 postgres=# ALTER ROLE orders SUPERUSER; ALTER ROLE orders_a PASSWORD 'changed-by-hand';
@@ -61,34 +61,34 @@ drift counter exposed to Prometheus:
 pgtenant_drift_repairs_total{kind="DatabaseRole",type="password"} 1
 pgtenant_drift_repairs_total{kind="DatabaseRole",type="role"} 1
 the client during the drift (logins fail between the change and the repair, the open session does not notice):
-11:25:01 FAIL psql: error: connection to server at "postgres.demo.svc" (10.96.162.54), port 5432 failed: FATAL:  password authentication failed for user "orders_a"
+18:28:20 FAIL psql: error: connection to server at "postgres.demo.svc" (10.96.197.89), port 5432 failed: FATAL:  password authentication failed for user "orders_a"
   ... 4 failed attempt(s) in total
-11:25:08 ok   login=orders_a row=9
-11:25:08 ok   login=orders_a backend_pid=153
+18:28:27 ok   login=orders_a row=9
+18:28:27 ok   login=orders_a backend_pid=148
 
 ==> 5/5 Force a credential rotation while the client is connected
 Secret holds: orders_a
-$ kubectl --context kind-pgtenant annotate databaserole orders-app -n demo pgtenant.dev/rotate=1798370709 --overwrite
+$ kubectl --context kind-pgtenant annotate databaserole orders-app -n demo pgtenant.dev/rotate=1798396108 --overwrite
 databaserole.pgtenant.dev/orders-app annotated
 Secret holds: orders_b
 $ kubectl --context kind-pgtenant get databaserole orders-app -n demo
 NAME         ROLE     DATABASE   ACTIVE     READY   SYNCED   LAST-ROTATION   AGE
-orders-app   orders   orders     orders_b   True    True     2s              18s
+orders-app   orders   orders     orders_b   True    True     2s              17s
 $ kubectl --context kind-pgtenant get events -n demo --field-selector reason=CredentialRotated -o custom-columns=REASON:.reason,MESSAGE:.message
 REASON              MESSAGE
 CredentialRotated   forced rotation: Secret "orders-db-credentials" now holds login role "orders_b"; "orders_a" stays valid for 5m0s
 
 Waiting for the kubelet to refresh the Secret mounted in the client pod (this can take a minute or two)...
 reconnect container around the switch:
-11:26:22 ok   login=orders_a row=76
-11:26:23 ok   login=orders_a row=77
-11:26:24 ok   login=orders_b row=78
-11:26:25 ok   login=orders_b row=79
-11:26:26 ok   login=orders_b row=80
-connection attempts since the rotation: 74, failed: 0
+18:29:18 ok   login=orders_a row=57
+18:29:19 ok   login=orders_a row=58
+18:29:20 ok   login=orders_b row=59
+18:29:21 ok   login=orders_b row=60
+18:29:22 ok   login=orders_b row=61
+connection attempts since the rotation: 55, failed: 0
 session container, same connection as before the rotation:
-11:26:27 ok   login=orders_a backend_pid=153
-11:26:29 ok   login=orders_a backend_pid=153
+18:29:21 ok   login=orders_a backend_pid=148
+18:29:23 ok   login=orders_a backend_pid=148
 rotation counter exposed to Prometheus:
 pgtenant_credential_rotations_total{trigger="forced"} 1
 
