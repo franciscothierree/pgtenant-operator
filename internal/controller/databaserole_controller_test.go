@@ -381,6 +381,29 @@ var _ = Describe("DatabaseRole controller", func() {
 		Expect(roleExists(Default, f.loginA())).To(BeFalse())
 	})
 
+	It("waits, with its logins closed, while the role holds privileges the operator did not grant", func() {
+		group := f.role.Spec.RoleName
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(f.role), f.role)).To(Succeed())
+		f.role.Spec.DeletionPolicy = pgtenantv1alpha1.DeletionPolicyDrop
+		Expect(k8sClient.Update(ctx, f.role)).To(Succeed())
+		expectSynced(f.role)
+		execSQL(f.db.Spec.Name, fmt.Sprintf(`CREATE TABLE shared (id int); GRANT SELECT ON shared TO %q`, group))
+
+		Expect(k8sClient.Delete(ctx, f.role)).To(Succeed())
+		synced := expectNotSynced(f.role, pgtenantv1alpha1.ReasonRoleOwnsObjects)
+		Expect(synced.Message).To(ContainSubstring("the operator did not grant"))
+
+		By("this refusal comes after the first changes: the roles exist, but logins are closed")
+		Expect(roleExists(Default, group)).To(BeTrue())
+		Expect(queryBool(Default, "postgres", "SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", f.loginA())).
+			To(BeFalse())
+
+		By("revoking the privilege: the roles can then go")
+		execSQL(f.db.Spec.Name, fmt.Sprintf(`REVOKE SELECT ON shared FROM %q`, group))
+		expectGone(f.role)
+		Expect(roleExists(Default, group)).To(BeFalse())
+	})
+
 	It("closes logins before the session count that allows a drop", func() {
 		admin, err := postgres.Connect(ctx, postgres.Config{
 			Host: pg.Host, Port: pg.Port, User: pg.User, Password: pg.Password, SSLMode: "disable",
