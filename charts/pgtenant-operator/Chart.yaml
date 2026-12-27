@@ -1,0 +1,11 @@
+apiVersion: v2
+name: pgtenant-operator
+description: Kubernetes operator that provisions databases, roles and grants on an existing PostgreSQL server, rotates credentials and repairs manual drift.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.29.0-0"
+keywords:
+  - postgresql
+  - operator
+  - multi-tenancy

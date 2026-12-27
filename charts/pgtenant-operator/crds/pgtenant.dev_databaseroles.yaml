@@ -1,0 +1,306 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: databaseroles.pgtenant.dev
+spec:
+  group: pgtenant.dev
+  names:
+    kind: DatabaseRole
+    listKind: DatabaseRoleList
+    plural: databaseroles
+    shortNames:
+    - pgrole
+    singular: databaserole
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.roleName
+      name: Role
+      type: string
+    - jsonPath: .spec.databaseRef.name
+      name: Database
+      type: string
+    - jsonPath: .status.activeUsername
+      name: Active
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Synced")].status
+      name: Synced
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Synced")].reason
+      name: Reason
+      priority: 1
+      type: string
+    - jsonPath: .status.lastRotationTime
+      name: Last-Rotation
+      type: date
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          DatabaseRole is a tenant role on a managed Database, with its credential
+          published in a Secret and rotated without downtime.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: DatabaseRoleSpec is the desired state of a tenant role.
+            properties:
+              databaseRef:
+                description: |-
+                  databaseRef names the Database object, in the same namespace, the role
+                  is granted access to. Immutable.
+                properties:
+                  name:
+                    description: name of the referenced object.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              deletionPolicy:
+                default: Retain
+                description: |-
+                  deletionPolicy decides what happens to the PostgreSQL roles when this
+                  object is deleted. Retain keeps them; Drop removes them once they have
+                  no active session and own no object.
+                enum:
+                - Retain
+                - Drop
+                type: string
+              grants:
+                description: grants held by the role.
+                properties:
+                  database:
+                    description: database privileges granted in addition to CONNECT.
+                    items:
+                      description: |-
+                        DatabasePrivilege is a privilege on the database itself, granted on top of
+                        CONNECT (which every DatabaseRole receives).
+                      enum:
+                      - CREATE
+                      - TEMPORARY
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  schemas:
+                    description: schemas the role may use.
+                    items:
+                      description: SchemaGrant lists the privileges the role holds
+                        on one schema.
+                      properties:
+                        name:
+                          description: name of the schema. It must already exist in
+                            the database.
+                          pattern: ^[a-z_][a-z0-9_]{0,62}$
+                          type: string
+                        privileges:
+                          description: privileges on the schema.
+                          items:
+                            description: SchemaPrivilege is a privilege on a schema.
+                            enum:
+                            - USAGE
+                            - CREATE
+                            type: string
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: set
+                      required:
+                      - name
+                      - privileges
+                      type: object
+                    maxItems: 32
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                type: object
+              roleName:
+                description: |-
+                  roleName is the name of the PostgreSQL group role that carries the
+                  grants. Two login roles, <roleName>_a and <roleName>_b, are members of
+                  it and take turns being the active credential. Immutable.
+                pattern: ^[a-z_][a-z0-9_]{0,60}$
+                type: string
+                x-kubernetes-validations:
+                - message: names starting with pg_ are reserved by PostgreSQL
+                  rule: '!self.startsWith(''pg_'')'
+              rotation:
+                description: |-
+                  rotation schedule. Without it the credential is rotated only on demand
+                  (annotation pgtenant.dev/rotate).
+                properties:
+                  gracePeriod:
+                    default: 5m
+                    description: |-
+                      gracePeriod is how long the previous credential keeps working after a
+                      rotation, so that clients have time to pick up the new Secret.
+                    type: string
+                    x-kubernetes-validations:
+                    - message: gracePeriod cannot be negative
+                      rule: duration(self) >= duration('0s')
+                  interval:
+                    description: interval between two rotations.
+                    type: string
+                    x-kubernetes-validations:
+                    - message: interval must be at least 1m
+                      rule: duration(self) >= duration('1m')
+                required:
+                - interval
+                type: object
+                x-kubernetes-validations:
+                - message: gracePeriod must be shorter than interval
+                  rule: '!has(self.gracePeriod) || duration(self.gracePeriod) < duration(self.interval)'
+              secretName:
+                description: |-
+                  secretName is the name of the Secret that receives the credential.
+                  Defaults to the name of this object. Immutable.
+                maxLength: 253
+                pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                type: string
+              serverRef:
+                description: serverRef names the PostgresServer, in the same namespace.
+                  Immutable.
+                properties:
+                  name:
+                    description: name of the referenced object.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+            required:
+            - databaseRef
+            - roleName
+            - serverRef
+            type: object
+          status:
+            description: |-
+              DatabaseRoleStatus is the observed state of a DatabaseRole. It never
+              contains secret material.
+            properties:
+              activeUsername:
+                description: activeUsername is the login role currently published
+                  in the Secret.
+                type: string
+              conditions:
+                description: |-
+                  conditions: Ready (the Secret holds a credential that authenticates)
+                  and Synced (the last reconciliation matched the spec).
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              lastRotationTime:
+                description: lastRotationTime is when the active credential was issued.
+                format: date-time
+                type: string
+              nextRotationTime:
+                description: nextRotationTime is when the next scheduled rotation
+                  is due.
+                format: date-time
+                type: string
+              observedGeneration:
+                description: observedGeneration is the generation of the spec the
+                  conditions refer to.
+                format: int64
+                type: integer
+              secretName:
+                description: secretName is the Secret holding the active credential.
+                type: string
+              syncedGeneration:
+                description: |-
+                  syncedGeneration is the last generation of the spec that was fully
+                  applied to PostgreSQL. Once it equals metadata.generation, a difference
+                  found in PostgreSQL was not caused by the spec: it is drift. Unlike the
+                  Synced condition it survives a failed pass, so drift that appears
+                  during an outage is still counted when the server is back.
+                format: int64
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

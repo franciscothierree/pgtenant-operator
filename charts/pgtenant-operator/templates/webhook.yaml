@@ -1,0 +1,64 @@
+{{- if .Values.webhook.enabled }}
+{{- /*
+The serving certificate is generated here, once. On upgrade the existing
+Secret is read back with lookup so the certificate (and the caBundle below)
+stay the same and running pods keep serving a certificate the API server
+trusts.
+*/}}
+{{- $secretName := include "pgtenant-operator.webhookSecret" . }}
+{{- $serviceName := include "pgtenant-operator.webhookService" . }}
+{{- $dns := printf "%s.%s.svc" $serviceName .Release.Namespace }}
+{{- $caCert := "" }}
+{{- $tlsCert := "" }}
+{{- $tlsKey := "" }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $secretName }}
+{{- if and $existing $existing.data (index $existing.data "ca.crt") }}
+{{- $caCert = index $existing.data "ca.crt" }}
+{{- $tlsCert = index $existing.data "tls.crt" }}
+{{- $tlsKey = index $existing.data "tls.key" }}
+{{- else }}
+{{- $validity := int .Values.webhook.certificateValidityDays }}
+{{- $ca := genCA "pgtenant-operator-webhook-ca" $validity }}
+{{- $cert := genSignedCert $dns nil (list $dns (printf "%s.cluster.local" $dns)) $validity $ca }}
+{{- $caCert = $ca.Cert | b64enc }}
+{{- $tlsCert = $cert.Cert | b64enc }}
+{{- $tlsKey = $cert.Key | b64enc }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pgtenant-operator.labels" . | nindent 4 }}
+type: kubernetes.io/tls
+data:
+  ca.crt: {{ $caCert }}
+  tls.crt: {{ $tlsCert }}
+  tls.key: {{ $tlsKey }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ include "pgtenant-operator.fullname" . }}
+  labels:
+    {{- include "pgtenant-operator.labels" . | nindent 4 }}
+webhooks:
+  {{- range $resource, $path := dict "databases" "/validate-pgtenant-dev-v1alpha1-database" "databaseroles" "/validate-pgtenant-dev-v1alpha1-databaserole" }}
+  - name: immutable.{{ $resource }}.pgtenant.dev
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    clientConfig:
+      caBundle: {{ $caCert }}
+      service:
+        name: {{ $serviceName }}
+        namespace: {{ $.Release.Namespace }}
+        path: {{ $path }}
+    rules:
+      - apiGroups: ["pgtenant.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["UPDATE"]
+        resources: [{{ $resource | quote }}]
+  {{- end }}
+{{- end }}

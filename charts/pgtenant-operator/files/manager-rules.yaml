@@ -1,0 +1,54 @@
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+  - get
+  - list
+  - update
+  - watch
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - pgtenant.dev
+  resources:
+  - databaseroles
+  - databases
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - pgtenant.dev
+  resources:
+  - databaseroles/finalizers
+  - databases/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - pgtenant.dev
+  resources:
+  - databaseroles/status
+  - databases/status
+  - postgresservers/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - pgtenant.dev
+  resources:
+  - postgresservers
+  verbs:
+  - get
+  - list
+  - watch

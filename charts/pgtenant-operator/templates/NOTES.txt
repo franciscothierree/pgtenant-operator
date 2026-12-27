@@ -1,0 +1,7 @@
+pgtenant-operator is installed in namespace {{ .Release.Namespace }}.
+
+Declare a server, then databases and roles on it:
+
+  kubectl get postgresservers,databases,databaseroles --all-namespaces
+
+Sample manifests: config/samples in the repository.
