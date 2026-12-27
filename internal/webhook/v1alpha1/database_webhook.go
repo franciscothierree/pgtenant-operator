@@ -13,22 +13,21 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
-
+// Package v1alpha1 holds the validating admission webhooks. They enforce the
+// one rule a CRD schema cannot express clearly: fields that identify the
+// PostgreSQL object cannot change once the object exists.
 package v1alpha1
 
 import (
 	"context"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	pgtenantv1alpha1 "github.com/franciscothierree/pgtenant-operator/api/v1alpha1"
 )
-
-// nolint:unused
-// log is for logging in this package.
-var databaselog = logf.Log.WithName("database-resource")
 
 // SetupDatabaseWebhookWithManager registers the webhook for Database in the manager.
 func SetupDatabaseWebhookWithManager(mgr ctrl.Manager) error {
@@ -37,44 +36,40 @@ func SetupDatabaseWebhookWithManager(mgr ctrl.Manager) error {
 		Complete()
 }
 
-// TODO(user): EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
+// +kubebuilder:webhook:path=/validate-pgtenant-dev-v1alpha1-database,mutating=false,failurePolicy=fail,sideEffects=None,groups=pgtenant.dev,resources=databases,verbs=update,versions=v1alpha1,name=vdatabase-v1alpha1.kb.io,admissionReviewVersions=v1
 
-// TODO(user): change verbs to "verbs=create;update;delete" if you want to enable deletion validation.
-// NOTE: If you want to customise the 'path', use the flags '--defaulting-path' or '--validation-path'.
-// +kubebuilder:webhook:path=/validate-pgtenant-dev-v1alpha1-database,mutating=false,failurePolicy=fail,sideEffects=None,groups=pgtenant.dev,resources=databases,verbs=create;update,versions=v1alpha1,name=vdatabase-v1alpha1.kb.io,admissionReviewVersions=v1
+// DatabaseValidator rejects updates that would point a Database at another
+// PostgreSQL database: the operator would lose track of the one it created.
+type DatabaseValidator struct{}
 
-// DatabaseValidator struct is responsible for validating the Database resource
-// when it is created, updated, or deleted.
-//
-// NOTE: The +kubebuilder:object:generate=false marker prevents controller-gen from generating DeepCopy methods,
-// as this struct is used only for temporary operations and does not need to be deeply copied.
-type DatabaseValidator struct {
-	// TODO(user): Add more fields as needed for validation
-}
-
-// ValidateCreate implements admission.Validator so a webhook will be registered for the type Database.
-func (v *DatabaseValidator) ValidateCreate(_ context.Context, obj *pgtenantv1alpha1.Database) (admission.Warnings, error) {
-	databaselog.Info("Validation for Database upon creation", "name", obj.GetName())
-
-	// TODO(user): fill in your validation logic upon object creation.
-
+// ValidateCreate accepts everything: creation rules live in the CRD schema.
+func (v *DatabaseValidator) ValidateCreate(context.Context, *pgtenantv1alpha1.Database) (admission.Warnings, error) {
 	return nil, nil
 }
 
-// ValidateUpdate implements admission.Validator so a webhook will be registered for the type Database.
-func (v *DatabaseValidator) ValidateUpdate(_ context.Context, oldObj, newObj *pgtenantv1alpha1.Database) (admission.Warnings, error) {
-	databaselog.Info("Validation for Database upon update", "name", newObj.GetName())
+// ValidateUpdate rejects changes to immutable fields.
+func (v *DatabaseValidator) ValidateUpdate(
+	_ context.Context, oldObj, newObj *pgtenantv1alpha1.Database,
+) (admission.Warnings, error) {
+	spec := field.NewPath("spec")
+	var errs field.ErrorList
+	errs = appendIfChanged(errs, spec.Child("name"), oldObj.Spec.Name, newObj.Spec.Name)
+	errs = appendIfChanged(errs, spec.Child("serverRef", "name"), oldObj.Spec.ServerRef.Name, newObj.Spec.ServerRef.Name)
+	if len(errs) == 0 {
+		return nil, nil
+	}
+	return nil, apierrors.NewInvalid(pgtenantv1alpha1.SchemeGroupVersion.WithKind("Database").GroupKind(), newObj.Name, errs)
+}
 
-	// TODO(user): fill in your validation logic upon object update.
-
+// ValidateDelete accepts everything.
+func (v *DatabaseValidator) ValidateDelete(context.Context, *pgtenantv1alpha1.Database) (admission.Warnings, error) {
 	return nil, nil
 }
 
-// ValidateDelete implements admission.Validator so a webhook will be registered for the type Database.
-func (v *DatabaseValidator) ValidateDelete(_ context.Context, obj *pgtenantv1alpha1.Database) (admission.Warnings, error) {
-	databaselog.Info("Validation for Database upon deletion", "name", obj.GetName())
-
-	// TODO(user): fill in your validation logic upon object deletion.
-
-	return nil, nil
+func appendIfChanged(errs field.ErrorList, path *field.Path, oldValue, newValue string) field.ErrorList {
+	if oldValue == newValue {
+		return errs
+	}
+	return append(errs, field.Invalid(path, newValue,
+		"field is immutable; delete the object and create a new one to change it"))
 }
