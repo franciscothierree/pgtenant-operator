@@ -151,6 +151,39 @@ var _ = Describe("Credential rotation", func() {
 		expectLogin(Default, second)
 	})
 
+	It("rebuilds a Secret deleted during the grace period on the older login role, keeping the lost credential valid", func() {
+		first := f.credentials()
+		second := forceRotation("one")
+		Eventually(func(g Gomega) string {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(f.role), f.role)).To(Succeed())
+			return f.role.Status.ActiveUsername
+		}).Should(Equal(f.loginB()))
+
+		By("deleting the Secret while both login roles are open")
+		Expect(k8sClient.Delete(ctx, second)).To(Succeed())
+		var third *corev1.Secret
+		Eventually(func(g Gomega) {
+			third = &corev1.Secret{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(second), third)).To(Succeed())
+			g.Expect(third.UID).NotTo(Equal(second.UID))
+			expectLogin(g, third)
+		}).Should(Succeed())
+
+		By("the new credential took the login role published before the lost one")
+		Expect(string(third.Data[SecretKeyUsername])).To(Equal(f.loginA()))
+		Expect(third.Data[SecretKeyPassword]).NotTo(Equal(first.Data[SecretKeyPassword]))
+		By("whoever read the lost Secret keeps the grace period")
+		expectLogin(Default, second)
+		Expect(third.Annotations[annotationPreviousRetired]).To(Equal("false"))
+
+		By("and loses it at the end")
+		clock.Advance(defaultGracePeriod + time.Second)
+		Eventually(func(g Gomega) bool {
+			return queryBool(g, "postgres", "SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", f.loginB())
+		}).Should(BeFalse())
+		expectLogin(Default, f.credentials())
+	})
+
 	It("re-disables a retired login role that was re-enabled by hand", func() {
 		forceRotation("retire")
 		clock.Advance(defaultGracePeriod + time.Second)

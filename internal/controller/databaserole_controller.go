@@ -76,6 +76,7 @@ func NewDatabaseRoleReconciler(mgr ctrl.Manager, opts Options) *DatabaseRoleReco
 // +kubebuilder:rbac:groups=pgtenant.dev,resources=databaseroles,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=pgtenant.dev,resources=databaseroles/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=pgtenant.dev,resources=databaseroles/finalizers,verbs=update
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update
 
 // Reconcile moves PostgreSQL and the Secret towards the DatabaseRole spec, or
 // applies the deletion policy when the object is being deleted.
@@ -395,7 +396,13 @@ func (r *DatabaseRoleReconciler) rebuildLoginRole(
 	openA, openB := stateA.Exists && stateA.Login, stateB.Exists && stateB.Login
 	switch {
 	case openA && openB:
-		return otherLoginRole(role.Spec.RoleName, role.Status.ActiveUsername), true, nil
+		// The cached object may predate the status written by the rotation
+		// that opened the second login role: ask the API server.
+		fresh := &pgtenantv1alpha1.DatabaseRole{}
+		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(role), fresh); err != nil {
+			return "", false, err
+		}
+		return otherLoginRole(role.Spec.RoleName, fresh.Status.ActiveUsername), true, nil
 	case openA:
 		return slotB, true, nil
 	default:
