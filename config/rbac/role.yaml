@@ -1,0 +1,38 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manager-role
+rules:
+- apiGroups:
+  - pgtenant.dev
+  resources:
+  - databaseroles
+  - databases
+  - postgresservers
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - pgtenant.dev
+  resources:
+  - databaseroles/finalizers
+  - databases/finalizers
+  - postgresservers/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - pgtenant.dev
+  resources:
+  - databaseroles/status
+  - databases/status
+  - postgresservers/status
+  verbs:
+  - get
+  - patch
+  - update
