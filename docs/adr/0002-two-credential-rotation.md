@@ -31,7 +31,8 @@ first rotation. A rotation runs in this order (`syncCredential`):
 
 The rotation state is stored on the Secret itself, in annotations:
 `pgtenant.dev/rotated-at`, `pgtenant.dev/rotate-request` (last honoured value
-of the request annotation) and `pgtenant.dev/previous-retired`. A rotation is
+of the request annotation), `pgtenant.dev/previous-retired` and, while a
+request is postponed, `pgtenant.dev/rotate-deferred`. A rotation is
 due when `rotated-at + spec.rotation.interval` has passed, or when the
 `pgtenant.dev/rotate` annotation of the `DatabaseRole` holds a value different
 from `rotate-request`.
@@ -58,6 +59,9 @@ from `rotate-request`.
   grace period (a second `pgtenant.dev/rotate` in a row) is postponed to the
   end of that period, with a `RotationDeferred` event: rotating at once would
   give a new password to a login role that applications may still be using.
+  The event is emitted once per request: the Secret annotation
+  `pgtenant.dev/rotate-deferred` records the request already announced and
+  is removed by the rotation.
 - A deleted Secret is rebuilt with a new password on the login role that is
   not in use, so whoever still holds the lost credential keeps the grace
   period. PostgreSQL decides when only one login role is open. When both are

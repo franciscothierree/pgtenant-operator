@@ -21,6 +21,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 
 	pgtenantv1alpha1 "github.com/franciscothierree/pgtenant-operator/api/v1alpha1"
 )
@@ -116,5 +117,62 @@ func TestGracePeriod(t *testing.T) {
 	role.Spec.Rotation = &pgtenantv1alpha1.Rotation{GracePeriod: &metav1.Duration{Duration: time.Minute}}
 	if got := gracePeriod(role); got != time.Minute {
 		t.Errorf("with a schedule: %s, want 1m", got)
+	}
+}
+
+// A rotation asked for during a grace period is announced once: the Secret
+// carries the announced request from one pass to the next.
+func TestDueRotationAnnouncesADeferralOnce(t *testing.T) {
+	issued := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	recorder := events.NewFakeRecorder(10)
+	r := &DatabaseRoleReconciler{base: base{Recorder: recorder}}
+	role := &pgtenantv1alpha1.DatabaseRole{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{pgtenantv1alpha1.AnnotationRotate: "2"}},
+		Spec:       pgtenantv1alpha1.DatabaseRoleSpec{RoleName: "app"},
+	}
+	server := &pgtenantv1alpha1.PostgresServer{}
+	secret := &corev1.Secret{}
+	applyCredential(secret, credential{username: "app_b", password: "s3cret", rotatedAt: issued, rotateRequest: "1"}, server, "db")
+
+	// pass reads the Secret, decides, and writes the Secret back, as
+	// syncCredential does when it does not rotate.
+	pass := func(now time.Time) string {
+		t.Helper()
+		cred, ok := credentialFromSecret(secret, "app")
+		if !ok {
+			t.Fatal("the Secret must hold a usable credential")
+		}
+		trigger := r.dueRotation(role, &cred, now)
+		applyCredential(secret, cred, server, "db")
+		return trigger
+	}
+
+	during := issued.Add(time.Minute)
+	for range 3 {
+		if trigger := pass(during); trigger != "" {
+			t.Fatalf("within the grace period: trigger %q, want none", trigger)
+		}
+	}
+	if got := len(recorder.Events); got != 1 {
+		t.Errorf("%d RotationDeferred events for one request over three passes, want 1", got)
+	}
+	if got := secret.Annotations[annotationRotateDeferred]; got != "forced:2" {
+		t.Errorf("announced request in the Secret: %q, want %q", got, "forced:2")
+	}
+
+	role.Annotations[pgtenantv1alpha1.AnnotationRotate] = "3"
+	pass(during)
+	if got := len(recorder.Events); got != 2 {
+		t.Errorf("%d events after a different request, want 2", got)
+	}
+
+	if trigger := pass(issued.Add(defaultGracePeriod)); trigger != triggerForced {
+		t.Errorf("after the grace period: trigger %q, want %q", trigger, triggerForced)
+	}
+	if _, kept := secret.Annotations[annotationRotateDeferred]; kept {
+		t.Error("the announced request must be forgotten once nothing is postponed")
+	}
+	if got := len(recorder.Events); got != 2 {
+		t.Errorf("%d events after the grace period, want 2", got)
 	}
 }

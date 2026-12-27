@@ -265,7 +265,7 @@ func (r *DatabaseRoleReconciler) syncCredential(
 	cred, found := credentialFromSecret(secret, group)
 	trigger := ""
 	if found {
-		trigger = r.dueRotation(role, cred, now)
+		trigger = r.dueRotation(role, &cred, now)
 	}
 
 	if !found || trigger != "" {
@@ -356,15 +356,24 @@ func (r *DatabaseRoleReconciler) syncCredential(
 // A rotation reuses the login role that the previous rotation left behind.
 // Until that role is retired, applications may be connecting with it, and
 // giving it a new password would lock them out: a rotation asked for during
-// the grace period is postponed to its end.
+// the grace period is postponed to its end. The postponement is recorded in
+// cred, for the caller to write to the Secret.
 func (r *DatabaseRoleReconciler) dueRotation(
-	role *pgtenantv1alpha1.DatabaseRole, cred credential, now time.Time,
+	role *pgtenantv1alpha1.DatabaseRole, cred *credential, now time.Time,
 ) string {
-	trigger := rotationTrigger(role, cred, now)
+	trigger := rotationTrigger(role, *cred, now)
 	graceEnd := cred.rotatedAt.Add(gracePeriod(role))
 	if trigger == "" || cred.previousRetired || !now.Before(graceEnd) {
+		cred.deferredRequest = ""
 		return trigger
 	}
+	// Announced once per request: the Secret remembers which one was, as it
+	// remembers the rest of the rotation state.
+	deferred := trigger + ":" + role.Annotations[pgtenantv1alpha1.AnnotationRotate]
+	if cred.deferredRequest == deferred {
+		return ""
+	}
+	cred.deferredRequest = deferred
 	r.Recorder.Eventf(role, nil, corev1.EventTypeNormal, "RotationDeferred", "Rotate",
 		"%s rotation postponed to %s: login role %q is still within the grace period of the previous rotation",
 		trigger, graceEnd.UTC().Format(time.RFC3339), otherLoginRole(role.Spec.RoleName, cred.username))

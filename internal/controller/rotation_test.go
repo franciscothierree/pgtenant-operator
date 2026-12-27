@@ -140,12 +140,21 @@ var _ = Describe("Credential rotation", func() {
 			return reasons
 		}).Should(ContainElement("RotationDeferred"))
 
+		By("the postponement was announced once, not at every pass of the wait")
+		Expect(f.credentials().Annotations).To(HaveKeyWithValue(annotationRotateDeferred, "forced:two"))
+		for _, event := range events.Items {
+			if event.Reason == "RotationDeferred" {
+				Expect(event.Series).To(BeNil(), "a repeated event is recorded as a series")
+			}
+		}
+
 		By("once the grace period is over the postponed rotation happens")
 		clock.Advance(defaultGracePeriod + time.Second)
 		Eventually(func(g Gomega) {
 			third := f.credentials()
 			g.Expect(string(third.Data[SecretKeyUsername])).To(Equal(f.loginA()))
 			g.Expect(third.Data[SecretKeyPassword]).NotTo(Equal(first.Data[SecretKeyPassword]))
+			g.Expect(third.Annotations).NotTo(HaveKey(annotationRotateDeferred))
 			expectLogin(g, third)
 		}).Should(Succeed())
 		expectLogin(Default, second)

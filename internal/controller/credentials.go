@@ -49,6 +49,10 @@ const (
 	// annotationPreviousRetired is "true" once the login role that was active
 	// before the last rotation has been disabled.
 	annotationPreviousRetired = "pgtenant.dev/previous-retired"
+	// annotationRotateDeferred names the rotation request whose postponement
+	// has been announced with a RotationDeferred event, so that the event is
+	// emitted once and not at every pass of the wait. Absent otherwise.
+	annotationRotateDeferred = "pgtenant.dev/rotate-deferred"
 )
 
 // defaultGracePeriod applies to forced rotations of a role that has no
@@ -79,6 +83,8 @@ type credential struct {
 	rotateRequest string
 	// previousRetired is true once the other login role has been disabled.
 	previousRetired bool
+	// deferredRequest is the postponed rotation already announced, if any.
+	deferredRequest string
 }
 
 // credentialFromSecret returns the state stored in the Secret, or false when
@@ -93,6 +99,7 @@ func credentialFromSecret(secret *corev1.Secret, roleName string) (credential, b
 		password:        string(secret.Data[SecretKeyPassword]),
 		rotateRequest:   secret.Annotations[annotationRotateRequest],
 		previousRetired: secret.Annotations[annotationPreviousRetired] == "true",
+		deferredRequest: secret.Annotations[annotationRotateDeferred],
 	}
 	slotA, slotB := loginRoles(roleName)
 	if (cred.username != slotA && cred.username != slotB) || cred.password == "" {
@@ -134,6 +141,11 @@ func applyCredential(
 	secret.Annotations[annotationRotatedAt] = cred.rotatedAt.UTC().Format(time.RFC3339)
 	secret.Annotations[annotationRotateRequest] = cred.rotateRequest
 	secret.Annotations[annotationPreviousRetired] = fmt.Sprintf("%t", cred.previousRetired)
+	if cred.deferredRequest != "" {
+		secret.Annotations[annotationRotateDeferred] = cred.deferredRequest
+	} else {
+		delete(secret.Annotations, annotationRotateDeferred)
+	}
 	if secret.Labels == nil {
 		secret.Labels = map[string]string{}
 	}
