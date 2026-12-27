@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -386,20 +387,27 @@ var _ = Describe("DatabaseRole controller", func() {
 		}, "postgres")
 		Expect(err).NotTo(HaveOccurred())
 		defer admin.Close(ctx)
-		secret := f.credentials()
-		session, err := tenantConn(secret)
+
+		// A role no DatabaseRole manages: nothing reopens it during the test.
+		login := uniqueName("closing_")
+		execSQL("postgres", fmt.Sprintf(`CREATE ROLE %q LOGIN PASSWORD 'closing'`, login))
+		connect := func() (*pgx.Conn, error) {
+			return pgx.Connect(ctx, pg.ConnString(login, "closing", "postgres"))
+		}
+		session, err := connect()
 		Expect(err).NotTo(HaveOccurred())
 		defer func() { _ = session.Close(ctx) }()
 
 		By("the open session is counted, and from then on nobody else gets in")
-		sessions, err := admin.CloseLogins(ctx, f.loginA(), f.loginB())
+		sessions, err := admin.CloseLogins(ctx, login, login+"_absent")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(sessions).To(Equal(1))
-		_, err = tenantConn(secret)
+		_, err = connect()
 		Expect(err).To(MatchError(ContainSubstring("28000")))
 
-		By("the role is not being deleted, so the operator opens it again")
-		Eventually(func(g Gomega) { expectLogin(g, secret) }).Should(Succeed())
+		By("the session that was open is not terminated")
+		_, err = session.Exec(ctx, "SELECT 1")
+		Expect(err).NotTo(HaveOccurred())
 	})
 
 	It("gives up on a statement that hangs, without holding up the other resources", func() {
