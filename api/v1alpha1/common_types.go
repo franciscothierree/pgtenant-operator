@@ -36,18 +36,22 @@ const (
 	ReasonDatabaseNotReady  = "DatabaseNotReady"
 	ReasonSchemaNotFound    = "SchemaNotFound"
 	ReasonSecretConflict    = "SecretConflict"
+	ReasonRoleNameConflict  = "RoleNameConflict"
+	ReasonNameConflict      = "NameConflict"
+	ReasonTLSError          = "TLSError"
+	ReasonLoginRejected     = "LoginRejected"
 	ReasonActiveConnections = "ActiveConnections"
 	ReasonRoleOwnsObjects   = "RoleOwnsObjects"
 	ReasonReconcileError    = "ReconcileError"
-	ReasonDeleting          = "Deleting"
 )
 
 // Finalizer is set on Database and DatabaseRole so the operator can apply the
 // deletion policy before the object disappears from the API.
 const Finalizer = "pgtenant.dev/finalizer"
 
-// AnnotationRotate forces a credential rotation on a DatabaseRole. Any change
-// of its value triggers exactly one rotation.
+// AnnotationRotate forces a credential rotation on a DatabaseRole. Setting it
+// to a non-empty value that differs from the last one honoured triggers
+// exactly one rotation; removing it triggers none.
 const AnnotationRotate = "pgtenant.dev/rotate"
 
 // DeletionPolicy tells the operator what to do in PostgreSQL when the custom

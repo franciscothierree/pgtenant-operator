@@ -80,9 +80,11 @@ func (r *PostgresServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	case errors.As(err, &unreachableErr):
 		ready.Status, ready.Reason = metav1.ConditionFalse, pgtenantv1alpha1.ReasonServerUnreachable
 		ready.Message = err.Error()
+		result = ctrl.Result{} // the returned error drives the backoff
 	default:
 		ready.Status, ready.Reason = metav1.ConditionFalse, pgtenantv1alpha1.ReasonReconcileError
 		ready.Message = err.Error()
+		result = ctrl.Result{}
 	}
 	meta.SetStatusCondition(&server.Status.Conditions, ready)
 	server.Status.ObservedGeneration = server.Generation

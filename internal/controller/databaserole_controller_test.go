@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	pgtenantv1alpha1 "github.com/franciscothierree/pgtenant-operator/api/v1alpha1"
+	"github.com/franciscothierree/pgtenant-operator/internal/postgres"
 )
 
 const (
@@ -155,6 +156,23 @@ var _ = Describe("DatabaseRole controller", func() {
 				return "postgres", fmt.Sprintf(`DROP ROLE %q`, f.loginA())
 			},
 			func(g Gomega, f *fixture) { expectLogin(g, f.credentials()) }),
+		Entry("a login role added to a predefined role", driftLoginRole,
+			func(f *fixture) (string, string) {
+				return "postgres", fmt.Sprintf(`GRANT pg_read_all_data TO %q`, f.loginA())
+			},
+			func(g Gomega, f *fixture) {
+				g.Expect(queryBool(g, "postgres", "SELECT pg_has_role($1, 'pg_read_all_data', 'MEMBER')", f.loginA())).
+					To(BeFalse())
+				expectLogin(g, f.credentials())
+			}),
+		Entry("the group role added to a predefined role", driftRole,
+			func(f *fixture) (string, string) {
+				return "postgres", fmt.Sprintf(`GRANT pg_write_all_data TO %q`, f.role.Spec.RoleName)
+			},
+			func(g Gomega, f *fixture) {
+				g.Expect(queryBool(g, "postgres", "SELECT pg_has_role($1, 'pg_write_all_data', 'MEMBER')",
+					f.role.Spec.RoleName)).To(BeFalse())
+			}),
 		Entry("a privilege escalation on the group role", driftRole,
 			func(f *fixture) (string, string) {
 				return "postgres", fmt.Sprintf(`ALTER ROLE %q SUPERUSER CREATEDB`, f.role.Spec.RoleName)
@@ -185,7 +203,7 @@ var _ = Describe("DatabaseRole controller", func() {
 			}),
 	)
 
-	It("recreates a deleted Secret with a credential that works", func() {
+	It("recreates a deleted Secret on the other login role, keeping the lost credential valid", func() {
 		before := driftRepairs(databaseRoleKind, driftSecret)
 		old := f.credentials()
 		Expect(k8sClient.Delete(ctx, old)).To(Succeed())
@@ -194,8 +212,10 @@ var _ = Describe("DatabaseRole controller", func() {
 			secret := &corev1.Secret{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(old), secret)).To(Succeed())
 			g.Expect(secret.UID).NotTo(Equal(old.UID))
+			g.Expect(string(secret.Data[SecretKeyUsername])).To(Equal(f.loginB()))
 			expectLogin(g, secret)
 		}).Should(Succeed())
+		expectLogin(Default, old)
 		Expect(driftRepairs(databaseRoleKind, driftSecret)).To(Equal(before + 1))
 	})
 
@@ -257,6 +277,38 @@ var _ = Describe("DatabaseRole controller", func() {
 		Expect(roleExists(Default, f.loginA())).To(BeFalse())
 	})
 
+	It("leaves schemas created by the tenant alone", func() {
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(f.role), f.role)).To(Succeed())
+		f.role.Spec.Grants.Database = []pgtenantv1alpha1.DatabasePrivilege{"CREATE"}
+		Expect(k8sClient.Update(ctx, f.role)).To(Succeed())
+		expectSynced(f.role)
+
+		By("the tenant creates a schema and shares it, which writes the owner into the schema ACL")
+		session, err := tenantConn(f.credentials())
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { _ = session.Close(ctx) }()
+		_, err = session.Exec(ctx, "CREATE SCHEMA private; GRANT USAGE ON SCHEMA private TO PUBLIC")
+		Expect(err).NotTo(HaveOccurred())
+
+		before := driftRepairs(databaseRoleKind, driftSchemaPrivileges)
+		Consistently(func(g Gomega) {
+			g.Expect(driftRepairs(databaseRoleKind, driftSchemaPrivileges)).To(Equal(before))
+			_, err := session.Exec(ctx, "CREATE TABLE IF NOT EXISTS private.t (id int)")
+			g.Expect(err).NotTo(HaveOccurred())
+		}, "4s", "500ms").Should(Succeed())
+	})
+
+	It("refuses a roleName that collides with the operator's own admin role", func() {
+		role := f.newRole()
+		role.Name, role.Spec.RoleName = "admin-clash", pg.User
+		Expect(k8sClient.Create(ctx, role)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, role) })
+
+		expectNotSynced(role, pgtenantv1alpha1.ReasonRoleNameConflict)
+		Expect(queryBool(Default, "postgres", "SELECT rolsuper AND rolcanlogin FROM pg_roles WHERE rolname = $1", pg.User)).
+			To(BeTrue())
+	})
+
 	It("does not drop a role that owns tenant data, and says why", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(f.role), f.role)).To(Succeed())
 		f.role.Spec.DeletionPolicy = pgtenantv1alpha1.DeletionPolicyDrop
@@ -271,13 +323,82 @@ var _ = Describe("DatabaseRole controller", func() {
 
 		Expect(k8sClient.Delete(ctx, f.role)).To(Succeed())
 		synced := expectNotSynced(f.role, pgtenantv1alpha1.ReasonRoleOwnsObjects)
-		Expect(synced.Message).To(ContainSubstring("still owns objects"))
+		Expect(synced.Message).To(ContainSubstring("still own objects"))
+
+		By("the refused drop changed nothing: the roles and the credential still work")
 		Expect(roleExists(Default, f.role.Spec.RoleName)).To(BeTrue())
+		Expect(roleExists(Default, f.loginA())).To(BeTrue())
+		expectLogin(Default, f.credentials())
 
 		By("removing the data: the role can then go")
 		execSQL(f.db.Spec.Name, "DROP TABLE invoices")
 		expectGone(f.role)
 		Expect(roleExists(Default, f.role.Spec.RoleName)).To(BeFalse())
+	})
+
+	It("does not drop while a login role owns objects, and revokes nothing", func() {
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(f.role), f.role)).To(Succeed())
+		f.role.Spec.DeletionPolicy = pgtenantv1alpha1.DeletionPolicyDrop
+		Expect(k8sClient.Update(ctx, f.role)).To(Succeed())
+		expectSynced(f.role)
+
+		By("a session leaves the group role and creates a table as the login role itself")
+		session, err := tenantConn(f.credentials())
+		Expect(err).NotTo(HaveOccurred())
+		_, err = session.Exec(ctx, "SET ROLE NONE; CREATE TABLE mine (id int)")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(session.Close(ctx)).To(Succeed())
+		Expect(queryBool(Default, f.db.Spec.Name,
+			"SELECT tableowner = $1 FROM pg_tables WHERE tablename = 'mine'", f.loginA())).To(BeTrue())
+
+		Expect(k8sClient.Delete(ctx, f.role)).To(Succeed())
+		expectNotSynced(f.role, pgtenantv1alpha1.ReasonRoleOwnsObjects)
+		Expect(queryBool(Default, f.db.Spec.Name, hasSchemaPrivilege, f.role.Spec.RoleName, "CREATE")).To(BeTrue())
+		Expect(queryBool(Default, "postgres", hasDatabasePrivilege, f.role.Spec.RoleName, f.db.Spec.Name, "CONNECT")).
+			To(BeTrue())
+		expectLogin(Default, f.credentials())
+
+		execSQL(f.db.Spec.Name, "DROP TABLE mine")
+		expectGone(f.role)
+		Expect(roleExists(Default, f.loginA())).To(BeFalse())
+	})
+
+	It("closes logins before the session count that allows a drop", func() {
+		admin, err := postgres.Connect(ctx, postgres.Config{
+			Host: pg.Host, Port: pg.Port, User: pg.User, Password: pg.Password, SSLMode: "disable",
+		}, "postgres")
+		Expect(err).NotTo(HaveOccurred())
+		defer admin.Close(ctx)
+		secret := f.credentials()
+		session, err := tenantConn(secret)
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { _ = session.Close(ctx) }()
+
+		By("the open session is counted, and from then on nobody else gets in")
+		sessions, err := admin.CloseLogins(ctx, f.loginA(), f.loginB())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sessions).To(Equal(1))
+		_, err = tenantConn(secret)
+		Expect(err).To(MatchError(ContainSubstring("28000")))
+
+		By("the role is not being deleted, so the operator opens it again")
+		Eventually(func(g Gomega) { expectLogin(g, secret) }).Should(Succeed())
+	})
+
+	It("refuses a roleName that overlaps the login roles of another DatabaseRole", func() {
+		time.Sleep(1100 * time.Millisecond) // see the Database test: timestamps have a one-second resolution
+		clash := f.newRole()
+		clash.Name, clash.Spec.RoleName = "clash", f.loginA()
+		clash.Spec.DeletionPolicy = pgtenantv1alpha1.DeletionPolicyDrop
+		Expect(k8sClient.Create(ctx, clash)).To(Succeed())
+		synced := expectNotSynced(clash, pgtenantv1alpha1.ReasonRoleNameConflict)
+		Expect(synced.Message).To(ContainSubstring(`already used by DatabaseRole "app"`))
+
+		By("deleting the refused object with Drop leaves the first one's login role alone")
+		Expect(k8sClient.Delete(ctx, clash)).To(Succeed())
+		expectGone(clash)
+		Expect(roleExists(Default, f.loginA())).To(BeTrue())
+		expectLogin(Default, f.credentials())
 	})
 
 	DescribeTable("rejects invalid specs with CEL and schema rules",

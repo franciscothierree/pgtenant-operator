@@ -171,6 +171,15 @@ spec:
                   conditions refer to.
                 format: int64
                 type: integer
+              syncedGeneration:
+                description: |-
+                  syncedGeneration is the last generation of the spec that was fully
+                  applied to PostgreSQL. Once it equals metadata.generation, a difference
+                  found in PostgreSQL was not caused by the spec: it is drift. Unlike the
+                  Synced condition it survives a failed pass, so drift that appears
+                  during an outage is still counted when the server is back.
+                format: int64
+                type: integer
             type: object
         required:
         - spec

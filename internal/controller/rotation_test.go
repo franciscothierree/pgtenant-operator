@@ -17,8 +17,10 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -95,18 +97,58 @@ var _ = Describe("Credential rotation", func() {
 
 		By("after the grace period the previous credential is refused for new sessions")
 		clock.Advance(defaultGracePeriod + time.Second)
-		Eventually(func() error {
+		Eventually(func() string {
 			conn, err := tenantConn(before)
 			if err == nil {
 				_ = conn.Close(ctx)
+				return "login accepted"
 			}
-			return err
-		}).Should(MatchError(ContainSubstring("28")), "expected an authentication failure (SQLSTATE class 28)")
+			if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+				return pgErr.Code
+			}
+			return err.Error()
+		}).Should(Equal("28P01"), "the retired role has no password any more")
 
 		By("while the session opened before the rotation is still alive")
 		_, err = session.Exec(ctx, "INSERT INTO orders VALUES (3)")
 		Expect(err).NotTo(HaveOccurred())
 		expectLogin(Default, f.credentials())
+	})
+
+	It("postpones a second forced rotation until the grace period of the first is over", func() {
+		first := f.credentials()
+		second := forceRotation("one")
+
+		By("asking again while the first credential is within its grace period")
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(f.role), f.role)).To(Succeed())
+		patch := client.MergeFrom(f.role.DeepCopy())
+		f.role.Annotations[pgtenantv1alpha1.AnnotationRotate] = "two"
+		Expect(k8sClient.Patch(ctx, f.role, patch)).To(Succeed())
+
+		Consistently(func(g Gomega) {
+			g.Expect(f.credentials().Data).To(Equal(second.Data))
+			expectLogin(g, first)
+			expectLogin(g, second)
+		}, "4s", "500ms").Should(Succeed())
+		events := &eventsv1.EventList{}
+		Eventually(func(g Gomega) []string {
+			g.Expect(k8sClient.List(ctx, events, client.InNamespace(f.namespace))).To(Succeed())
+			reasons := make([]string, 0, len(events.Items))
+			for _, event := range events.Items {
+				reasons = append(reasons, event.Reason)
+			}
+			return reasons
+		}).Should(ContainElement("RotationDeferred"))
+
+		By("once the grace period is over the postponed rotation happens")
+		clock.Advance(defaultGracePeriod + time.Second)
+		Eventually(func(g Gomega) {
+			third := f.credentials()
+			g.Expect(string(third.Data[SecretKeyUsername])).To(Equal(f.loginA()))
+			g.Expect(third.Data[SecretKeyPassword]).NotTo(Equal(first.Data[SecretKeyPassword]))
+			expectLogin(g, third)
+		}).Should(Succeed())
+		expectLogin(Default, second)
 	})
 
 	It("re-disables a retired login role that was re-enabled by hand", func() {

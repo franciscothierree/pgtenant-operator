@@ -18,6 +18,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -56,6 +57,9 @@ const (
 	triggerScheduled = "scheduled"
 
 	privilegeConnect = "CONNECT"
+
+	// indexDatabaseRef indexes DatabaseRoles by the Database they refer to.
+	indexDatabaseRef = "spec.databaseRef.name"
 )
 
 // DatabaseRoleReconciler keeps a tenant role, its grants and its credential
@@ -77,8 +81,8 @@ func NewDatabaseRoleReconciler(mgr ctrl.Manager, opts Options) *DatabaseRoleReco
 // applies the deletion policy when the object is being deleted.
 func (r *DatabaseRoleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	role := &pgtenantv1alpha1.DatabaseRole{}
-	conditions := func() []metav1.Condition { return role.Status.Conditions }
-	if err := r.getFresh(ctx, req.NamespacedName, role, conditions); err != nil {
+	applied := func() bool { return role.Status.SyncedGeneration == role.Generation }
+	if err := r.getFresh(ctx, req.NamespacedName, role, applied); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -93,7 +97,7 @@ func (r *DatabaseRoleReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if !controllerutil.ContainsFinalizer(role, pgtenantv1alpha1.Finalizer) {
-		patch := client.MergeFrom(role.DeepCopy())
+		patch := client.MergeFromWithOptions(role.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		controllerutil.AddFinalizer(role, pgtenantv1alpha1.Finalizer)
 		if err := r.Patch(ctx, role, patch); err != nil {
 			return ctrl.Result{}, err
@@ -112,6 +116,15 @@ func (r *DatabaseRoleReconciler) sync(ctx context.Context, role *pgtenantv1alpha
 	if err != nil {
 		return 0, err
 	}
+	if err := checkRoleName(role.Spec.RoleName, cfg.User); err != nil {
+		return 0, err
+	}
+	if err := r.nameConflict(ctx, role); err != nil {
+		return 0, err
+	}
+	// Once this generation has been applied, whatever differs in PostgreSQL
+	// was changed there: it is drift.
+	drifted := role.Status.SyncedGeneration == role.Generation
 	// Connecting comes before looking at the Database: if the server is
 	// down, that is the cause to report, not "database not ready".
 	admin, err := connect(ctx, databaseRoleController, cfg, server.Spec.MaintenanceDatabase)
@@ -125,20 +138,23 @@ func (r *DatabaseRoleReconciler) sync(ctx context.Context, role *pgtenantv1alpha
 		return 0, err
 	}
 
+	// Each step reports its repairs as soon as it is done, so that a failure
+	// further down does not hide them.
 	changes, err := r.syncGrants(ctx, role, admin, cfg, db.Spec.Name)
+	if drifted {
+		r.recordDrift(ctx, role, databaseRoleKind, changes)
+	}
 	if err != nil {
 		return 0, err
 	}
 
 	target := credentialTarget{server: server, cfg: cfg, database: db.Spec.Name}
-	cred, credentialChanges, err := r.syncCredential(ctx, role, admin, target)
+	cred, changes, err := r.syncCredential(ctx, role, admin, target)
+	if drifted {
+		r.recordDrift(ctx, role, databaseRoleKind, changes)
+	}
 	if err != nil {
 		return 0, err
-	}
-	changes = append(changes, credentialChanges...)
-
-	if wasSynced(role.Status.Conditions, role.Generation) {
-		r.recordDrift(ctx, role, databaseRoleKind, changes)
 	}
 
 	role.Status.SecretName = role.CredentialsSecretName()
@@ -163,7 +179,7 @@ func (r *DatabaseRoleReconciler) syncGrants(
 
 	changed, err := admin.EnsureRole(ctx, postgres.RoleSpec{Name: group})
 	if err != nil {
-		return nil, err
+		return changes, err
 	}
 	if changed {
 		changes = append(changes, driftRole)
@@ -175,7 +191,7 @@ func (r *DatabaseRoleReconciler) syncGrants(
 	}
 	changed, err = admin.SyncDatabasePrivileges(ctx, database, group, databasePrivileges)
 	if err != nil {
-		return nil, err
+		return changes, err
 	}
 	if changed {
 		changes = append(changes, driftDatabasePrivileges)
@@ -184,7 +200,7 @@ func (r *DatabaseRoleReconciler) syncGrants(
 	// Schema ACLs live in the tenant database, not in the maintenance one.
 	tenant, err := connect(ctx, databaseRoleController, cfg, database)
 	if err != nil {
-		return nil, err
+		return changes, err
 	}
 	defer tenant.Close(ctx)
 
@@ -192,10 +208,10 @@ func (r *DatabaseRoleReconciler) syncGrants(
 	for _, grant := range role.Spec.Grants.Schemas {
 		exists, err := tenant.SchemaExists(ctx, grant.Name)
 		if err != nil {
-			return nil, err
+			return changes, err
 		}
 		if !exists {
-			return nil, blocked(pgtenantv1alpha1.ReasonSchemaNotFound,
+			return changes, blocked(pgtenantv1alpha1.ReasonSchemaNotFound,
 				"schema %q does not exist in database %q", grant.Name, database)
 		}
 		for _, privilege := range grant.Privileges {
@@ -204,7 +220,7 @@ func (r *DatabaseRoleReconciler) syncGrants(
 	}
 	changed, err = tenant.SyncSchemaPrivileges(ctx, group, schemaPrivileges)
 	if err != nil {
-		return nil, err
+		return changes, err
 	}
 	if changed {
 		changes = append(changes, driftSchemaPrivileges)
@@ -241,16 +257,25 @@ func (r *DatabaseRoleReconciler) syncCredential(
 	cred, found := credentialFromSecret(secret, group)
 	trigger := ""
 	if found {
-		trigger = rotationTrigger(role, cred, now)
+		trigger = r.dueRotation(role, cred, now)
 	}
 
 	if !found || trigger != "" {
 		previous := cred.username
-		// With no usable Secret, otherLoginRole yields the first login role.
+		next, previousInUse := otherLoginRole(group, previous), true
+		if !found {
+			// The Secret is gone or unusable.
+			if next, previousInUse, err = r.rebuildLoginRole(ctx, role, admin); err != nil {
+				return credential{}, nil, err
+			}
+		}
 		cred = credential{
-			username:      otherLoginRole(group, previous),
-			rotatedAt:     now,
-			rotateRequest: role.Annotations[pgtenantv1alpha1.AnnotationRotate],
+			username:  next,
+			rotatedAt: now,
+			// With no other login role open there is nothing to retire and
+			// no grace period to wait for.
+			previousRetired: !previousInUse,
+			rotateRequest:   role.Annotations[pgtenantv1alpha1.AnnotationRotate],
 		}
 		if cred.password, err = postgres.GeneratePassword(); err != nil {
 			return credential{}, nil, err
@@ -278,23 +303,16 @@ func (r *DatabaseRoleReconciler) syncCredential(
 		login := postgres.RoleSpec{Name: cred.username, Login: true, MemberOf: group}
 		changed, err := admin.EnsureRole(ctx, login)
 		if err != nil {
-			return credential{}, nil, err
+			return credential{}, changes, err
 		}
 		if changed {
 			changes = append(changes, driftLoginRole)
 		}
-		// The only way to know the password in the Secret is still the one
-		// PostgreSQL accepts is to log in with it.
-		loginCfg := target.cfg
-		loginCfg.User, loginCfg.Password = cred.username, cred.password
-		accepted, err := postgres.CheckLogin(ctx, loginCfg, target.database)
+		repaired, err := r.repairPassword(ctx, admin, cred, target)
 		if err != nil {
-			return credential{}, nil, err
+			return credential{}, changes, err
 		}
-		if !accepted {
-			if err := admin.SetPassword(ctx, cred.username, cred.password); err != nil {
-				return credential{}, nil, err
-			}
+		if repaired {
 			changes = append(changes, driftPassword)
 		}
 	}
@@ -304,11 +322,11 @@ func (r *DatabaseRoleReconciler) syncCredential(
 		previous := otherLoginRole(group, cred.username)
 		state, err := admin.RoleState(ctx, previous)
 		if err != nil {
-			return credential{}, nil, err
+			return credential{}, changes, err
 		}
 		if state.Exists && state.Login {
 			if err := admin.DisableLogin(ctx, previous); err != nil {
-				return credential{}, nil, err
+				return credential{}, changes, err
 			}
 			if cred.previousRetired {
 				changes = append(changes, driftRetiredLoginRole)
@@ -320,19 +338,102 @@ func (r *DatabaseRoleReconciler) syncCredential(
 	// Keeps the retirement marker and the connection details (host, port,
 	// database) current; a no-op when nothing changed.
 	if _, err := r.writeSecret(ctx, role, secret, cred, target); err != nil {
-		return credential{}, nil, err
+		return credential{}, changes, err
 	}
 	return cred, changes, nil
 }
 
+// dueRotation returns the reason to rotate now, or "" when there is none.
+//
+// A rotation reuses the login role that the previous rotation left behind.
+// Until that role is retired, applications may be connecting with it, and
+// giving it a new password would lock them out: a rotation asked for during
+// the grace period is postponed to its end.
+func (r *DatabaseRoleReconciler) dueRotation(
+	role *pgtenantv1alpha1.DatabaseRole, cred credential, now time.Time,
+) string {
+	trigger := rotationTrigger(role, cred, now)
+	graceEnd := cred.rotatedAt.Add(gracePeriod(role))
+	if trigger == "" || cred.previousRetired || !now.Before(graceEnd) {
+		return trigger
+	}
+	r.Recorder.Eventf(role, nil, corev1.EventTypeNormal, "RotationDeferred", "Rotate",
+		"%s rotation postponed to %s: login role %q is still within the grace period of the previous rotation",
+		trigger, graceEnd.UTC().Format(time.RFC3339), otherLoginRole(role.Spec.RoleName, cred.username))
+	return ""
+}
+
+// rebuildLoginRole chooses the login role for a credential that replaces a
+// lost Secret, and tells whether the other login role may be in use. Whoever
+// read the lost Secret may still be using its credential, so the choice
+// avoids the login role that is open.
+//
+// PostgreSQL decides when it can: with one login role open, the other one is
+// taken. With both open (a rotation is within its grace period) only the
+// status knows which one was published last; this is the one decision that
+// reads status, and a stale status then costs the grace period of the lost
+// credential, nothing more.
+func (r *DatabaseRoleReconciler) rebuildLoginRole(
+	ctx context.Context, role *pgtenantv1alpha1.DatabaseRole, admin *postgres.Conn,
+) (slot string, otherInUse bool, err error) {
+	slotA, slotB := loginRoles(role.Spec.RoleName)
+	stateA, err := admin.RoleState(ctx, slotA)
+	if err != nil {
+		return "", false, err
+	}
+	stateB, err := admin.RoleState(ctx, slotB)
+	if err != nil {
+		return "", false, err
+	}
+	openA, openB := stateA.Exists && stateA.Login, stateB.Exists && stateB.Login
+	switch {
+	case openA && openB:
+		return otherLoginRole(role.Spec.RoleName, role.Status.ActiveUsername), true, nil
+	case openA:
+		return slotB, true, nil
+	default:
+		return slotA, openB, nil
+	}
+}
+
+// repairPassword logs in with the credential of the Secret, which is the only
+// way to know that PostgreSQL still accepts it, and sets the password again
+// if it was changed. It returns true when it had to.
+func (r *DatabaseRoleReconciler) repairPassword(
+	ctx context.Context, admin *postgres.Conn, cred credential, target credentialTarget,
+) (bool, error) {
+	loginCfg := target.cfg
+	loginCfg.User, loginCfg.Password = cred.username, cred.password
+	accepted, err := postgres.CheckLogin(ctx, loginCfg, target.database)
+	switch {
+	case postgres.IsLoginRejected(err):
+		// The role itself is in order (EnsureRole just checked it), so the
+		// refusal comes from the server's client authentication rules.
+		return false, blocked(pgtenantv1alpha1.ReasonLoginRejected,
+			"the server refuses logins of role %q from the operator (pg_hba.conf?); the credential cannot be verified",
+			cred.username)
+	case postgres.IsUnreachable(err):
+		return false, unreachable(databaseRoleController, err)
+	case err != nil:
+		return false, err
+	case accepted:
+		return false, nil
+	}
+	return true, admin.SetPassword(ctx, cred.username, cred.password)
+}
+
 // credentialsSecret returns the Secret of the role, or nil when it does not
 // exist. A Secret of that name owned by something else is never touched.
+//
+// It is read from the API server, not from the cache: the Secret is the
+// rotation state, and deciding on a copy that predates the operator's own
+// last write could rotate twice.
 func (r *DatabaseRoleReconciler) credentialsSecret(
 	ctx context.Context, role *pgtenantv1alpha1.DatabaseRole,
 ) (*corev1.Secret, error) {
 	secret := &corev1.Secret{}
 	key := types.NamespacedName{Namespace: role.Namespace, Name: role.CredentialsSecretName()}
-	if err := r.Get(ctx, key, secret); err != nil {
+	if err := r.APIReader.Get(ctx, key, secret); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
@@ -429,26 +530,65 @@ func (r *DatabaseRoleReconciler) finalize(ctx context.Context, role *pgtenantv1a
 	}
 	defer admin.Close(ctx)
 
+	if err := r.nameConflict(ctx, role); err != nil {
+		if _, isConflict := errors.AsType[*blockedError](err); !isConflict {
+			return err
+		}
+		// The roles belong to the older object and are not this one's to drop.
+		logf.FromContext(ctx).Info("Not dropping roles claimed by an older object", "role", role.Spec.RoleName)
+		return nil
+	}
+
 	group := role.Spec.RoleName
 	slotA, slotB := loginRoles(group)
+
+	// First everything that can refuse the drop, without changing anything:
+	// a refusal here leaves the tenant exactly as it was.
 	sessions, err := admin.ActiveSessions(ctx, slotA, slotB)
 	if err != nil {
 		return err
 	}
 	if sessions > 0 {
-		return blocked(pgtenantv1alpha1.ReasonActiveConnections,
-			"role %q is not dropped: it has %d active session(s); it is dropped once they are closed", group, sessions)
+		return blockedBySessions(group, sessions)
+	}
+	owned, _, err := admin.RoleDependencies(ctx, group, slotA, slotB)
+	if err != nil {
+		return err
+	}
+	if owned > 0 {
+		return blocked(pgtenantv1alpha1.ReasonRoleOwnsObjects,
+			"role %q is not dropped: it or its login roles still own objects (%d); "+
+				"drop or reassign them, or delete its Database with deletionPolicy Drop", group, owned)
 	}
 
+	// PostgreSQL drops a role even while it has a session, so the door is
+	// closed before the count that matters: once logins are off and no
+	// session is left, none can appear during the statements that follow.
+	if sessions, err = admin.CloseLogins(ctx, slotA, slotB); err != nil {
+		return err
+	}
+	if sessions > 0 {
+		return blockedBySessions(group, sessions)
+	}
 	if err := r.revokeAll(ctx, role, admin, cfg); err != nil {
 		return err
 	}
+	_, privileges, err := admin.RoleDependencies(ctx, group, slotA, slotB)
+	if err != nil {
+		return err
+	}
+	if privileges > 0 {
+		return blocked(pgtenantv1alpha1.ReasonRoleOwnsObjects,
+			"role %q is not dropped: it still holds privileges (%d) the operator did not grant "+
+				"or can no longer locate; revoke them", group, privileges)
+	}
+
 	for _, name := range []string{slotA, slotB, group} {
 		err := admin.DropRole(ctx, name)
 		if errors.Is(err, postgres.ErrRoleOwnsObjects) {
+			// Something was created or granted after the checks above.
 			return blocked(pgtenantv1alpha1.ReasonRoleOwnsObjects,
-				"role %q is not dropped: it still owns objects or holds privileges; "+
-					"drop or reassign them, or delete the Database with deletionPolicy Drop", name)
+				"role %q is not dropped: %q still owns objects or holds privileges", group, name)
 		}
 		if err != nil {
 			return err
@@ -456,6 +596,43 @@ func (r *DatabaseRoleReconciler) finalize(ctx context.Context, role *pgtenantv1a
 	}
 	r.Recorder.Eventf(role, nil, corev1.EventTypeNormal, "Dropped", "Delete", "dropped role %q and its login roles", group)
 	return nil
+}
+
+func blockedBySessions(group string, sessions int) error {
+	return blocked(pgtenantv1alpha1.ReasonActiveConnections,
+		"role %q is not dropped: it has %d active session(s); it is dropped once they are closed", group, sessions)
+}
+
+// nameConflict returns a blocked error when an older DatabaseRole of the same
+// namespace, on the same PostgresServer, already uses one of the three role
+// names this one needs (the group role and its two login roles). "app" and
+// "app_a" collide: the login role of the first is the group role of the
+// second.
+func (r *DatabaseRoleReconciler) nameConflict(ctx context.Context, role *pgtenantv1alpha1.DatabaseRole) error {
+	siblings := &pgtenantv1alpha1.DatabaseRoleList{}
+	if err := r.List(ctx, siblings, client.InNamespace(role.Namespace)); err != nil {
+		return err
+	}
+	names := roleNames(role.Spec.RoleName)
+	for i := range siblings.Items {
+		other := &siblings.Items[i]
+		if other.UID == role.UID || other.Spec.ServerRef.Name != role.Spec.ServerRef.Name || !older(other, role) {
+			continue
+		}
+		for _, name := range roleNames(other.Spec.RoleName) {
+			if slices.Contains(names, name) {
+				return blocked(pgtenantv1alpha1.ReasonRoleNameConflict,
+					"role %q is already used by DatabaseRole %q (roleName %q)", name, other.Name, other.Spec.RoleName)
+			}
+		}
+	}
+	return nil
+}
+
+// roleNames lists the PostgreSQL roles a DatabaseRole with this roleName owns.
+func roleNames(roleName string) []string {
+	slotA, slotB := loginRoles(roleName)
+	return []string{roleName, slotA, slotB}
 }
 
 // revokeAll removes the privileges the operator granted, when the database
@@ -487,6 +664,9 @@ func (r *DatabaseRoleReconciler) revokeAll(
 func (r *DatabaseRoleReconciler) updateStatus(
 	ctx context.Context, role, original *pgtenantv1alpha1.DatabaseRole, result ctrl.Result, err error,
 ) (ctrl.Result, error) {
+	if err == nil {
+		role.Status.SyncedGeneration = role.Generation
+	}
 	result, err = r.outcome(role, &role.Status.Conditions, result, err)
 	role.Status.ObservedGeneration = role.Generation
 	if !apiequality.Semantic.DeepEqual(original.Status, role.Status) {
@@ -503,19 +683,29 @@ func (r *DatabaseRoleReconciler) removeFinalizer(ctx context.Context, role *pgte
 	return client.IgnoreNotFound(r.Patch(ctx, role, patch))
 }
 
+// checkRoleName refuses role names that would make the operator alter the
+// role it connects with.
+func checkRoleName(roleName, adminUser string) error {
+	slotA, slotB := loginRoles(roleName)
+	if adminUser == roleName || adminUser == slotA || adminUser == slotB {
+		return blocked(pgtenantv1alpha1.ReasonRoleNameConflict,
+			"roleName %q collides with the admin role %q the operator connects with", roleName, adminUser)
+	}
+	return nil
+}
+
 // rolesForDatabase maps a Database event to the DatabaseRoles that refer to
 // it, so they proceed as soon as the database becomes ready.
 func (r *DatabaseRoleReconciler) rolesForDatabase(ctx context.Context, obj client.Object) []reconcile.Request {
 	roles := &pgtenantv1alpha1.DatabaseRoleList{}
-	if err := r.List(ctx, roles, client.InNamespace(obj.GetNamespace())); err != nil {
+	err := r.List(ctx, roles, client.InNamespace(obj.GetNamespace()), client.MatchingFields{indexDatabaseRef: obj.GetName()})
+	if err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to list DatabaseRoles", "database", obj.GetName())
 		return nil
 	}
-	var requests []reconcile.Request
+	requests := make([]reconcile.Request, 0, len(roles.Items))
 	for i := range roles.Items {
-		if roles.Items[i].Spec.DatabaseRef.Name == obj.GetName() {
-			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&roles.Items[i])})
-		}
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&roles.Items[i])})
 	}
 	return requests
 }
@@ -523,6 +713,13 @@ func (r *DatabaseRoleReconciler) rolesForDatabase(ctx context.Context, obj clien
 // SetupWithManager registers the controller. Besides its own kind it watches
 // the Secrets it owns (a deleted Secret is recreated at once) and Databases.
 func (r *DatabaseRoleReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	byDatabase := func(obj client.Object) []string {
+		return []string{obj.(*pgtenantv1alpha1.DatabaseRole).Spec.DatabaseRef.Name}
+	}
+	err := mgr.GetFieldIndexer().IndexField(context.Background(), &pgtenantv1alpha1.DatabaseRole{}, indexDatabaseRef, byDatabase)
+	if err != nil {
+		return err
+	}
 	specOrAnnotations := predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{})
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&pgtenantv1alpha1.DatabaseRole{}, builder.WithPredicates(specOrAnnotations)).

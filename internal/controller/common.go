@@ -167,11 +167,27 @@ func connect(ctx context.Context, controllerName string, cfg postgres.Config, da
 	if err == nil {
 		return conn, nil
 	}
+	if postgres.IsWrongPassword(err) || postgres.IsLoginRejected(err) {
+		// A fixed Secret is picked up at the next retry, without waiting for
+		// the end of a backoff.
+		return nil, blocked(pgtenantv1alpha1.ReasonAdminSecretError,
+			"the server refused the admin credentials of user %q", cfg.User)
+	}
+	if postgres.IsTLSFailure(err) {
+		// The server answers; the sslMode or the certificate is wrong.
+		return nil, blocked(pgtenantv1alpha1.ReasonTLSError,
+			"TLS negotiation with %s:%d failed (sslMode %q): %v", cfg.Host, cfg.Port, cfg.SSLMode, err)
+	}
 	if postgres.IsUnreachable(err) {
-		metrics.ConnectFailures.WithLabelValues(controllerName).Inc()
-		return nil, &unreachableError{err: err}
+		return nil, unreachable(controllerName, err)
 	}
 	return nil, fmt.Errorf("connecting to database %q: %w", database, err)
+}
+
+// unreachable counts a transport failure and wraps it.
+func unreachable(controllerName string, err error) error {
+	metrics.ConnectFailures.WithLabelValues(controllerName).Inc()
+	return &unreachableError{err: err}
 }
 
 // outcome translates the result of a reconciliation into the Ready and Synced
@@ -200,10 +216,12 @@ func (b *base) outcome(
 		ready.Status, ready.Reason = metav1.ConditionUnknown, pgtenantv1alpha1.ReasonServerUnreachable
 		synced.Status, synced.Reason = metav1.ConditionFalse, pgtenantv1alpha1.ReasonServerUnreachable
 		ready.Message, synced.Message = err.Error(), err.Error()
+		result = ctrl.Result{} // the returned error drives the backoff
 	default:
 		ready.Status, ready.Reason = metav1.ConditionUnknown, pgtenantv1alpha1.ReasonReconcileError
 		synced.Status, synced.Reason = metav1.ConditionFalse, pgtenantv1alpha1.ReasonReconcileError
 		ready.Message, synced.Message = err.Error(), err.Error()
+		result = ctrl.Result{}
 	}
 
 	previous := meta.FindStatusCondition(*conditions, pgtenantv1alpha1.ConditionSynced)
@@ -219,26 +237,27 @@ func (b *base) outcome(
 	return result, err
 }
 
-// wasSynced reports whether the current generation of the spec had already
-// been applied successfully. A difference found in PostgreSQL after that
-// point was not caused by the spec: it is drift.
-func wasSynced(conditions []metav1.Condition, generation int64) bool {
-	synced := meta.FindStatusCondition(conditions, pgtenantv1alpha1.ConditionSynced)
-	return synced != nil && synced.Status == metav1.ConditionTrue && synced.ObservedGeneration == generation
+// older reports whether a was created before b, with the UID as a stable
+// tie-break. Of two objects that claim the same PostgreSQL name, the older
+// one keeps it.
+func older(a, b client.Object) bool {
+	ta, tb := a.GetCreationTimestamp(), b.GetCreationTimestamp()
+	if !ta.Equal(&tb) {
+		return ta.Before(&tb)
+	}
+	return a.GetUID() < b.GetUID()
 }
 
-// getFresh loads obj from the cache and, when its conditions (as returned by
-// conditionsOf) do not show a completed sync, reads it again from the API
+// getFresh loads obj from the cache and, when applied() says that copy has
+// not seen its current generation applied, reads it again from the API
 // server. Right after the operator writes a status the cache may still hold
 // the previous copy; trusting it would make a repair pass look like initial
 // provisioning and the drift would go uncounted.
-func (b *base) getFresh(
-	ctx context.Context, key types.NamespacedName, obj client.Object, conditionsOf func() []metav1.Condition,
-) error {
+func (b *base) getFresh(ctx context.Context, key types.NamespacedName, obj client.Object, applied func() bool) error {
 	if err := b.Get(ctx, key, obj); err != nil {
 		return err
 	}
-	if wasSynced(conditionsOf(), obj.GetGeneration()) {
+	if applied() {
 		return nil
 	}
 	return b.APIReader.Get(ctx, key, obj)

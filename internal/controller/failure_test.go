@@ -36,22 +36,33 @@ import (
 )
 
 // dyingClient makes the manager die at the worst moment of a DatabaseRole
-// reconciliation: the roles exist in PostgreSQL, the password has been set,
-// and the Secret that should carry it is about to be written. The write
-// never reaches the API server.
+// reconciliation: the password has been set in PostgreSQL and the Secret that
+// should carry it is about to be written. The write never reaches the API
+// server. Create covers first provisioning, Update covers a rotation.
 type dyingClient struct {
 	client.Client
 	kill context.CancelFunc
 	died atomic.Bool
 }
 
+func (c *dyingClient) die() error {
+	c.died.Store(true)
+	c.kill()
+	return errors.New("process killed before the Secret was written")
+}
+
 func (c *dyingClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
 	if _, isSecret := obj.(*corev1.Secret); isSecret {
-		c.died.Store(true)
-		c.kill()
-		return errors.New("process killed before the Secret was written")
+		return c.die()
 	}
 	return c.Client.Create(ctx, obj, opts...)
+}
+
+func (c *dyingClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if _, isSecret := obj.(*corev1.Secret); isSecret {
+		return c.die()
+	}
+	return c.Client.Update(ctx, obj, opts...)
 }
 
 var _ = Describe("Failure modes", Ordered, func() {
@@ -104,6 +115,44 @@ var _ = Describe("Failure modes", Ordered, func() {
 		defer restarted.stop()
 		expectSynced(f.role)
 		expectLogin(Default, f.credentials())
+	})
+
+	It("converges after a crash in the middle of a rotation, without ever invalidating the Secret", func() {
+		f := provisionWithoutRole()
+		setup := startManager(managerConfig{})
+		Expect(k8sClient.Create(ctx, f.role)).To(Succeed())
+		expectSynced(f.role)
+		setup.stop()
+		before := f.credentials()
+
+		By("running a manager that dies after setting the new password, before switching the Secret")
+		var dying *dyingClient
+		crashing := startManager(managerConfig{
+			wrapRoleClient: func(inner client.Client, kill context.CancelFunc) client.Client {
+				dying = &dyingClient{Client: inner, kill: kill}
+				return dying
+			},
+		})
+		patch := client.MergeFrom(f.role.DeepCopy())
+		f.role.Annotations = map[string]string{pgtenantv1alpha1.AnnotationRotate: "crash"}
+		Expect(k8sClient.Patch(ctx, f.role, patch)).To(Succeed())
+		crashing.wait()
+		Expect(dying.died.Load()).To(BeTrue())
+
+		By("the Secret was not switched and what it holds still logs in")
+		Expect(roleExists(Default, f.loginB())).To(BeTrue(), "the idle login role was prepared before the crash")
+		Expect(f.credentials().ResourceVersion).To(Equal(before.ResourceVersion))
+		expectLogin(Default, before)
+
+		By("a new manager completes the rotation")
+		restarted := startManager(managerConfig{})
+		defer restarted.stop()
+		Eventually(func(g Gomega) {
+			secret := f.credentials()
+			g.Expect(string(secret.Data[SecretKeyUsername])).To(Equal(f.loginB()))
+			expectLogin(g, secret)
+		}).Should(Succeed())
+		expectLogin(Default, before)
 	})
 
 	It("hands over to another replica when the leader is killed mid-reconcile", func() {
@@ -182,15 +231,16 @@ var _ = Describe("Failure modes", Ordered, func() {
 		failures := func() float64 {
 			return testutil.ToFloat64(metrics.ConnectFailures.WithLabelValues(databaseController))
 		}
-		const window = 5 * time.Second
+		// The delays double from 200ms: 0.2, 0.4, 0.8, 1.6, then 2s for ever.
+		// After 4s the cap is reached, and a 6s window holds 3 retries, 4 at
+		// most with jitter at its edges. A fixed retry at the 1s resync
+		// interval would give 6, and no backoff at all thousands.
+		time.Sleep(4 * time.Second)
 		before := failures()
-		time.Sleep(window)
+		time.Sleep(6 * time.Second)
 		attempts := failures() - before
-		// With a 200ms base doubling up to a 2s cap, at most 6 retries fit in
-		// any 5s window (0, 0.2, 0.6, 1.4, 3.0, 5.0) and at least 2 once the
-		// cap is reached. Without backoff there would be thousands.
 		Expect(attempts).To(BeNumerically(">=", 2))
-		Expect(attempts).To(BeNumerically("<=", 6))
+		Expect(attempts).To(BeNumerically("<=", 4))
 
 		By("leaving the Secret alone while it cannot check anything")
 		Expect(f.credentials().ResourceVersion).To(Equal(secret.ResourceVersion))

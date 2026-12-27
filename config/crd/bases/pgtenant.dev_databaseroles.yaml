@@ -180,6 +180,7 @@ spec:
                   secretName is the name of the Secret that receives the credential.
                   Defaults to the name of this object. Immutable.
                 maxLength: 253
+                pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
                 type: string
               serverRef:
                 description: serverRef names the PostgresServer, in the same namespace.
@@ -286,6 +287,15 @@ spec:
               secretName:
                 description: secretName is the Secret holding the active credential.
                 type: string
+              syncedGeneration:
+                description: |-
+                  syncedGeneration is the last generation of the spec that was fully
+                  applied to PostgreSQL. Once it equals metadata.generation, a difference
+                  found in PostgreSQL was not caused by the spec: it is drift. Unlike the
+                  Synced condition it survives a failed pass, so drift that appears
+                  during an outage is still counted when the server is back.
+                format: int64
+                type: integer
             type: object
         required:
         - spec

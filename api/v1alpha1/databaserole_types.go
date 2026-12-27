@@ -43,8 +43,9 @@ type SchemaGrant struct {
 	Privileges []SchemaPrivilege `json:"privileges"`
 }
 
-// Grants is the full set of privileges of the role. Anything the role holds
-// on the database or on a schema that is not listed here is revoked.
+// Grants is the full set of privileges granted to the group role. Any other
+// privilege granted to it on the database, or on a schema it does not own, is
+// revoked.
 type Grants struct {
 	// database privileges granted in addition to CONNECT.
 	// +listType=set
@@ -106,6 +107,7 @@ type DatabaseRoleSpec struct {
 	// secretName is the name of the Secret that receives the credential.
 	// Defaults to the name of this object. Immutable.
 	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
 	// +optional
 	SecretName string `json:"secretName,omitempty"`
 
@@ -123,6 +125,14 @@ type DatabaseRoleStatus struct {
 	// observedGeneration is the generation of the spec the conditions refer to.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// syncedGeneration is the last generation of the spec that was fully
+	// applied to PostgreSQL. Once it equals metadata.generation, a difference
+	// found in PostgreSQL was not caused by the spec: it is drift. Unlike the
+	// Synced condition it survives a failed pass, so drift that appears
+	// during an outage is still counted when the server is back.
+	// +optional
+	SyncedGeneration int64 `json:"syncedGeneration,omitempty"`
 
 	// secretName is the Secret holding the active credential.
 	// +optional

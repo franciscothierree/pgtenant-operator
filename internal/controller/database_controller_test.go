@@ -16,6 +16,8 @@ limitations under the License.
 package controller
 
 import (
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,7 +27,10 @@ import (
 	pgtenantv1alpha1 "github.com/franciscothierree/pgtenant-operator/api/v1alpha1"
 )
 
-const publicCanConnect = "SELECT has_database_privilege('public', $1, 'CONNECT')"
+// publicHasAccess is true when PUBLIC may connect to, or create temporary
+// tables in, the database.
+const publicHasAccess = "SELECT has_database_privilege('public', $1, 'CONNECT') " +
+	"OR has_database_privilege('public', $1, 'TEMPORARY')"
 
 var _ = Describe("Database controller", func() {
 	var (
@@ -45,7 +50,7 @@ var _ = Describe("Database controller", func() {
 		expectSynced(db)
 
 		Expect(databaseExists(Default, db.Spec.Name)).To(BeTrue())
-		Expect(queryBool(Default, "postgres", publicCanConnect, db.Spec.Name)).To(BeFalse())
+		Expect(queryBool(Default, "postgres", publicHasAccess, db.Spec.Name)).To(BeFalse())
 		Expect(controllerutil.ContainsFinalizer(db, pgtenantv1alpha1.Finalizer)).To(BeTrue())
 		Expect(db.Status.ObservedGeneration).To(Equal(db.Generation))
 
@@ -70,26 +75,26 @@ var _ = Describe("Database controller", func() {
 		}).Should(Succeed())
 	})
 
-	It("revokes a CONNECT privilege handed back to PUBLIC", func() {
+	It("revokes a privilege handed back to PUBLIC", func() {
 		Expect(k8sClient.Create(ctx, db)).To(Succeed())
 		expectSynced(db)
-		before := driftRepairs(databaseKind, driftPublicConnect)
+		before := driftRepairs(databaseKind, driftPublicAccess)
 
-		execSQL("postgres", `GRANT CONNECT ON DATABASE "`+db.Spec.Name+`" TO PUBLIC`)
+		execSQL("postgres", `GRANT TEMPORARY ON DATABASE "`+db.Spec.Name+`" TO PUBLIC`)
 
 		Eventually(func(g Gomega) {
-			g.Expect(queryBool(g, "postgres", publicCanConnect, db.Spec.Name)).To(BeFalse())
-			g.Expect(driftRepairs(databaseKind, driftPublicConnect)).To(Equal(before + 1))
+			g.Expect(queryBool(g, "postgres", publicHasAccess, db.Spec.Name)).To(BeFalse())
+			g.Expect(driftRepairs(databaseKind, driftPublicAccess)).To(Equal(before + 1))
 		}).Should(Succeed())
 	})
 
 	It("does not count the initial provisioning as drift", func() {
 		missing := driftRepairs(databaseKind, driftDatabaseMissing)
-		public := driftRepairs(databaseKind, driftPublicConnect)
+		public := driftRepairs(databaseKind, driftPublicAccess)
 		Expect(k8sClient.Create(ctx, db)).To(Succeed())
 		expectSynced(db)
 		Expect(driftRepairs(databaseKind, driftDatabaseMissing)).To(Equal(missing))
-		Expect(driftRepairs(databaseKind, driftPublicConnect)).To(Equal(public))
+		Expect(driftRepairs(databaseKind, driftPublicAccess)).To(Equal(public))
 	})
 
 	It("keeps the database when deleted with deletionPolicy Retain", func() {
@@ -132,6 +137,40 @@ var _ = Describe("Database controller", func() {
 		Expect(session.Close(ctx)).To(Succeed())
 		expectGone(db)
 		Expect(databaseExists(Default, db.Spec.Name)).To(BeFalse())
+	})
+
+	It("refuses a second Database for the same database, and does not let it drop the first one's", func() {
+		Expect(k8sClient.Create(ctx, db)).To(Succeed())
+		expectSynced(db)
+
+		// Creation timestamps have a resolution of one second; within the
+		// same second the UID decides which object is the older one.
+		time.Sleep(1100 * time.Millisecond)
+		twin := f.newDatabase()
+		twin.Name, twin.Spec.Name = "twin", db.Spec.Name
+		twin.Spec.DeletionPolicy = pgtenantv1alpha1.DeletionPolicyDrop
+		Expect(k8sClient.Create(ctx, twin)).To(Succeed())
+		synced := expectNotSynced(twin, pgtenantv1alpha1.ReasonNameConflict)
+		Expect(synced.Message).To(ContainSubstring(`already managed by Database "db"`))
+
+		Expect(k8sClient.Delete(ctx, twin)).To(Succeed())
+		expectGone(twin)
+		Expect(databaseExists(Default, db.Spec.Name)).To(BeTrue())
+		expectSynced(db)
+	})
+
+	It("reports a TLS failure as a configuration error, not as an outage", func() {
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(f.server), f.server)).To(Succeed())
+		f.server.Spec.SSLMode = "require" // the test server has no TLS
+		Expect(k8sClient.Update(ctx, f.server)).To(Succeed())
+		Eventually(func(g Gomega) {
+			ready := refreshedCondition(g, f.server, pgtenantv1alpha1.ConditionReady)
+			g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(ready.Reason).To(Equal(pgtenantv1alpha1.ReasonTLSError))
+		}).Should(Succeed())
+
+		Expect(k8sClient.Create(ctx, db)).To(Succeed())
+		expectNotSynced(db, pgtenantv1alpha1.ReasonTLSError)
 	})
 
 	It("waits for a PostgresServer that does not exist yet", func() {

@@ -48,6 +48,14 @@ type DatabaseStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
+	// syncedGeneration is the last generation of the spec that was fully
+	// applied to PostgreSQL. Once it equals metadata.generation, a difference
+	// found in PostgreSQL was not caused by the spec: it is drift. Unlike the
+	// Synced condition it survives a failed pass, so drift that appears
+	// during an outage is still counted when the server is back.
+	// +optional
+	SyncedGeneration int64 `json:"syncedGeneration,omitempty"`
+
 	// conditions: Ready (the database exists) and Synced (the last
 	// reconciliation matched the spec).
 	// +listType=map
