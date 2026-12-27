@@ -269,7 +269,16 @@ var _ = Describe("DatabaseRole controller", func() {
 		Expect(k8sClient.Delete(ctx, f.role)).To(Succeed())
 		synced := expectNotSynced(f.role, pgtenantv1alpha1.ReasonActiveConnections)
 		Expect(synced.Message).To(ContainSubstring("1 active session"))
+
+		By("the refused drop changed nothing: the roles, the grants and the credential are as before")
+		Expect(roleExists(Default, f.role.Spec.RoleName)).To(BeTrue())
 		Expect(roleExists(Default, f.loginA())).To(BeTrue())
+		Expect(queryBool(Default, f.db.Spec.Name, hasSchemaPrivilege, f.role.Spec.RoleName, "CREATE")).To(BeTrue())
+		Expect(queryBool(Default, "postgres", hasDatabasePrivilege, f.role.Spec.RoleName, f.db.Spec.Name, "CONNECT")).
+			To(BeTrue())
+		_, err = session.Exec(ctx, "SELECT 1")
+		Expect(err).NotTo(HaveOccurred())
+		expectLogin(Default, f.credentials())
 
 		Expect(session.Close(ctx)).To(Succeed())
 		expectGone(f.role)
