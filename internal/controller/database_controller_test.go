@@ -20,6 +20,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -183,6 +184,30 @@ var _ = Describe("Database controller", func() {
 		later.ObjectMeta = metav1.ObjectMeta{Namespace: f.namespace, Name: "later"}
 		Expect(k8sClient.Create(ctx, later)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, later) })
+		expectSynced(db)
+	})
+
+	It("waits for an admin Secret that does not exist yet", func() {
+		admin := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: f.namespace, Name: f.server.Spec.AdminSecretRef.Name}, admin)).
+			To(Succeed())
+		Expect(k8sClient.Delete(ctx, admin)).To(Succeed())
+
+		Expect(k8sClient.Create(ctx, db)).To(Succeed())
+		synced := expectNotSynced(db, pgtenantv1alpha1.ReasonAdminSecretError)
+		Expect(synced.Message).To(ContainSubstring(`admin Secret "pg-admin" not found`))
+		Eventually(func(g Gomega) {
+			ready := refreshedCondition(g, f.server, pgtenantv1alpha1.ConditionReady)
+			g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(ready.Reason).To(Equal(pgtenantv1alpha1.ReasonAdminSecretError))
+		}).Should(Succeed())
+
+		By("creating the Secret again")
+		restored := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: admin.Namespace, Name: admin.Name},
+			Data:       admin.Data,
+		}
+		Expect(k8sClient.Create(ctx, restored)).To(Succeed())
 		expectSynced(db)
 	})
 
