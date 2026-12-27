@@ -5,7 +5,7 @@ Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    http://www.apache.org/licenses/LICENSE-2.0
+	http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -13,51 +13,106 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
-
 package controller
 
 import (
 	"context"
+	"errors"
 
-	"k8s.io/apimachinery/pkg/runtime"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	pgtenantv1alpha1 "github.com/franciscothierree/pgtenant-operator/api/v1alpha1"
 )
 
-// PostgresServerReconciler reconciles a PostgresServer object
+const postgresServerController = "postgresserver"
+
+// PostgresServerReconciler checks that a PostgresServer can be reached with
+// its admin credentials and reports it in the Ready condition. It changes
+// nothing on the server.
 type PostgresServerReconciler struct {
-	client.Client
-	Scheme *runtime.Scheme
+	base
 }
 
-// +kubebuilder:rbac:groups=pgtenant.dev,resources=postgresservers,verbs=get;list;watch;create;update;patch;delete
+// NewPostgresServerReconciler builds the reconciler from the manager.
+func NewPostgresServerReconciler(mgr ctrl.Manager, opts Options) *PostgresServerReconciler {
+	return &PostgresServerReconciler{base: newBase(mgr, postgresServerController, opts)}
+}
+
+// +kubebuilder:rbac:groups=pgtenant.dev,resources=postgresservers,verbs=get;list;watch
 // +kubebuilder:rbac:groups=pgtenant.dev,resources=postgresservers/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=pgtenant.dev,resources=postgresservers/finalizers,verbs=update
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the PostgresServer object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
-//
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/reconcile
+// Reconcile probes the server and updates the status.
 func (r *PostgresServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	_ = logf.FromContext(ctx)
+	server := &pgtenantv1alpha1.PostgresServer{}
+	if err := r.Get(ctx, req.NamespacedName, server); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	original := server.DeepCopy()
 
-	// TODO(user): your logic here
+	version, err := r.probe(ctx, server)
 
-	return ctrl.Result{}, nil
+	ready := metav1.Condition{
+		Type:               pgtenantv1alpha1.ConditionReady,
+		ObservedGeneration: server.Generation,
+		Status:             metav1.ConditionTrue,
+		Reason:             pgtenantv1alpha1.ReasonAvailable,
+		Message:            "connected with the admin credentials",
+	}
+	result := ctrl.Result{RequeueAfter: r.ResyncInterval}
+
+	var (
+		blockedErr     *blockedError
+		unreachableErr *unreachableError
+	)
+	switch {
+	case err == nil:
+		server.Status.Version = version
+	case errors.As(err, &blockedErr):
+		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, blockedErr.reason, blockedErr.message
+		result, err = ctrl.Result{RequeueAfter: r.RetryInterval}, nil
+	case errors.As(err, &unreachableErr):
+		ready.Status, ready.Reason = metav1.ConditionFalse, pgtenantv1alpha1.ReasonServerUnreachable
+		ready.Message = err.Error()
+	default:
+		ready.Status, ready.Reason = metav1.ConditionFalse, pgtenantv1alpha1.ReasonReconcileError
+		ready.Message = err.Error()
+	}
+	meta.SetStatusCondition(&server.Status.Conditions, ready)
+	server.Status.ObservedGeneration = server.Generation
+
+	if !apiequality.Semantic.DeepEqual(original.Status, server.Status) {
+		if patchErr := r.Status().Patch(ctx, server, client.MergeFrom(original)); patchErr != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(patchErr)
+		}
+	}
+	return result, err
 }
 
-// SetupWithManager sets up the controller with the Manager.
+func (r *PostgresServerReconciler) probe(ctx context.Context, server *pgtenantv1alpha1.PostgresServer) (string, error) {
+	cfg, err := r.serverConfig(ctx, server)
+	if err != nil {
+		return "", err
+	}
+	conn, err := connect(ctx, postgresServerController, cfg, server.Spec.MaintenanceDatabase)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close(ctx)
+	return conn.ServerVersion(ctx)
+}
+
+// SetupWithManager registers the controller.
 func (r *PostgresServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&pgtenantv1alpha1.PostgresServer{}).
-		Named("postgresserver").
+		For(&pgtenantv1alpha1.PostgresServer{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Named(postgresServerController).
+		WithOptions(r.controllerOptions()).
 		Complete(r)
 }

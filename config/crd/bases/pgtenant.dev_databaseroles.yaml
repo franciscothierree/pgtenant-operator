@@ -174,7 +174,7 @@ spec:
                 type: object
                 x-kubernetes-validations:
                 - message: gracePeriod must be shorter than interval
-                  rule: duration(self.gracePeriod) < duration(self.interval)
+                  rule: '!has(self.gracePeriod) || duration(self.gracePeriod) < duration(self.interval)'
               secretName:
                 description: |-
                   secretName is the name of the Secret that receives the credential.

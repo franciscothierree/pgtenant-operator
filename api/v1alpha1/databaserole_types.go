@@ -5,7 +5,7 @@ Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    http://www.apache.org/licenses/LICENSE-2.0
+	http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -60,7 +60,7 @@ type Grants struct {
 }
 
 // Rotation configures scheduled credential rotation.
-// +kubebuilder:validation:XValidation:rule="duration(self.gracePeriod) < duration(self.interval)",message="gracePeriod must be shorter than interval"
+// +kubebuilder:validation:XValidation:rule="!has(self.gracePeriod) || duration(self.gracePeriod) < duration(self.interval)",message="gracePeriod must be shorter than interval"
 type Rotation struct {
 	// interval between two rotations.
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m')",message="interval must be at least 1m"
@@ -72,7 +72,7 @@ type Rotation struct {
 	// +kubebuilder:default="5m"
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="gracePeriod cannot be negative"
 	// +optional
-	GracePeriod metav1.Duration `json:"gracePeriod,omitempty"`
+	GracePeriod *metav1.Duration `json:"gracePeriod,omitempty"`
 }
 
 // DatabaseRoleSpec is the desired state of a tenant role.
