@@ -45,9 +45,17 @@ client_logs() { $K logs -n "$NS" deploy/orders-client -c "$1" --since-time="$2";
 
 step "1/5 Install PostgreSQL (the server that 'already exists') and the operator with Helm"
 # The admin password is generated here and never written to the repository.
-# It is kept across re-runs: the data volume remembers the first one.
-admin_password="$($K get secret postgres-admin -n "$NS" -o jsonpath='{.data.password}' 2>/dev/null | base64 -d || true)"
-admin_password="${admin_password:-$(openssl rand -hex 16)}"
+# It is kept across re-runs: the data volume remembers the first one. Only a
+# Secret that does not exist leads to a new password; any other failure to
+# read it stops the script, since a new password would not match the volume.
+if existing="$($K get secret postgres-admin -n "$NS" -o jsonpath='{.data.password}' 2>&1)"; then
+  admin_password="$(printf '%s' "$existing" | base64 -d)"
+elif printf '%s' "$existing" | grep -q 'NotFound'; then
+  admin_password="$(openssl rand -hex 16)"
+else
+  echo "cannot read Secret postgres-admin in namespace ${NS}: ${existing}" >&2
+  exit 1
+fi
 $H upgrade --install postgres hack/charts/postgres --namespace "$NS" --create-namespace \
   --set adminPassword="$admin_password" --wait --timeout 180s > /dev/null
 echo "helm release 'postgres' installed in namespace ${NS}"
