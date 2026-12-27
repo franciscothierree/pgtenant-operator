@@ -212,7 +212,6 @@ Never run in production. One API version, `v1alpha1`; no CRD version upgrade has
 
 **Not verified**
 
-- The CI workflow is written and checked with actionlint but has not run on GitHub yet.
 - `make docker-buildx` (arm64 + amd64) has not completed here: the arm64 image is the one built and tested, the amd64 half was stopped for lack of disk space.
 - The Grafana dashboard (`config/grafana/pgtenant-operator.json`) was validated as JSON but not loaded into a Grafana instance.
 
