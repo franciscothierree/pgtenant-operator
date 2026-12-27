@@ -301,12 +301,20 @@ var _ = Describe("DatabaseRole controller", func() {
 	It("refuses a roleName that collides with the operator's own admin role", func() {
 		role := f.newRole()
 		role.Name, role.Spec.RoleName = "admin-clash", pg.User
+		role.Spec.DeletionPolicy = pgtenantv1alpha1.DeletionPolicyDrop
 		Expect(k8sClient.Create(ctx, role)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, role) })
 
 		expectNotSynced(role, pgtenantv1alpha1.ReasonRoleNameConflict)
-		Expect(queryBool(Default, "postgres", "SELECT rolsuper AND rolcanlogin FROM pg_roles WHERE rolname = $1", pg.User)).
-			To(BeTrue())
+		adminIntact := func() bool {
+			return queryBool(Default, "postgres", "SELECT rolsuper AND rolcanlogin FROM pg_roles WHERE rolname = $1", pg.User)
+		}
+		Expect(adminIntact()).To(BeTrue())
+
+		By("deleting the refused object with Drop releases it and leaves the admin role alone")
+		Expect(k8sClient.Delete(ctx, role)).To(Succeed())
+		expectGone(role)
+		Expect(adminIntact()).To(BeTrue())
 	})
 
 	It("does not drop a role that owns tenant data, and says why", func() {

@@ -531,6 +531,11 @@ func (r *DatabaseRoleReconciler) finalize(ctx context.Context, role *pgtenantv1a
 	if err != nil {
 		return err
 	}
+	if err := checkRoleName(role.Spec.RoleName, cfg.User); err != nil {
+		// Never synced, and the roles it names are the operator's own.
+		logf.FromContext(ctx).Info("Not dropping the admin role", "role", role.Spec.RoleName)
+		return nil
+	}
 	admin, err := connect(ctx, databaseRoleController, cfg, server.Spec.MaintenanceDatabase)
 	if err != nil {
 		return err

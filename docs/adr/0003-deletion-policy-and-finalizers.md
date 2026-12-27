@@ -32,6 +32,9 @@ it.
 
 `Drop` on a `DatabaseRole` (`databaserole_controller.go`):
 
+- an object that was refused because its names collide with an older
+  `DatabaseRole` or with the operator's admin role never owned those roles:
+  it is released without touching them;
 - with an open session on either login role, nothing is dropped
   (`ActiveConnections`);
 - `pg_shdepend` is read before anything is changed (`RoleDependencies`). If
