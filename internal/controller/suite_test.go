@@ -145,7 +145,10 @@ func testOptions() Options {
 		RetryInterval:  500 * time.Millisecond,
 		BackoffBase:    200 * time.Millisecond,
 		BackoffMax:     2 * time.Second,
-		Now:            clock.Now,
+		// Shorter than the 5s connect timeout of the driver, so that the
+		// test of a hanging server always ends on this deadline.
+		PassTimeout: 3 * time.Second,
+		Now:         clock.Now,
 	}
 }
 

@@ -56,7 +56,11 @@ func (r *PostgresServerReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	original := server.DeepCopy()
 
-	version, err := r.probe(ctx, server)
+	var version string
+	err := r.withDeadline(ctx, func(ctx context.Context) (err error) {
+		version, err = r.probe(ctx, server)
+		return err
+	})
 
 	ready := metav1.Condition{
 		Type:               pgtenantv1alpha1.ConditionReady,

@@ -69,7 +69,8 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if !controllerutil.ContainsFinalizer(db, pgtenantv1alpha1.Finalizer) {
 			return ctrl.Result{}, nil
 		}
-		if err := r.finalize(ctx, db); err != nil {
+		finalize := func(ctx context.Context) error { return r.finalize(ctx, db) }
+		if err := r.withDeadline(ctx, finalize); err != nil {
 			return r.updateStatus(ctx, db, ctrl.Result{}, err)
 		}
 		return ctrl.Result{}, r.removeFinalizer(ctx, db)
@@ -85,7 +86,7 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 
-	err := r.sync(ctx, db)
+	err := r.withDeadline(ctx, func(ctx context.Context) error { return r.sync(ctx, db) })
 	return r.updateStatus(ctx, db, ctrl.Result{RequeueAfter: r.ResyncInterval}, err)
 }
 

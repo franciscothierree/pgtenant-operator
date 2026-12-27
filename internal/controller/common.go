@@ -56,6 +56,11 @@ type Options struct {
 	// unreachable.
 	BackoffBase time.Duration
 	BackoffMax  time.Duration
+	// PassTimeout bounds the PostgreSQL work of one pass. Each controller has
+	// one worker: without it, a statement that never returns (a lock held by
+	// someone else, a server that accepts connections and then stalls) would
+	// stop every other resource of the same kind.
+	PassTimeout time.Duration
 	// Now returns the current time. Tests replace it to move the clock.
 	Now func() time.Time
 }
@@ -67,6 +72,7 @@ func DefaultOptions() Options {
 		RetryInterval:  10 * time.Second,
 		BackoffBase:    time.Second,
 		BackoffMax:     5 * time.Minute,
+		PassTimeout:    30 * time.Second,
 		Now:            time.Now,
 	}
 }
@@ -182,6 +188,20 @@ func connect(ctx context.Context, controllerName string, cfg postgres.Config, da
 		return nil, unreachable(controllerName, err)
 	}
 	return nil, fmt.Errorf("connecting to database %q: %w", database, err)
+}
+
+// withDeadline runs the PostgreSQL work of one pass under PassTimeout. Work
+// cut short by the deadline is reported like an unreachable server and retried
+// with backoff. The caller keeps its own context for the status update that
+// follows.
+func (b *base) withDeadline(ctx context.Context, work func(context.Context) error) error {
+	workCtx, cancel := context.WithTimeout(ctx, b.PassTimeout)
+	defer cancel()
+	err := work(workCtx)
+	if err != nil && errors.Is(workCtx.Err(), context.DeadlineExceeded) {
+		return &unreachableError{err: fmt.Errorf("PostgreSQL did not answer within %s: %w", b.PassTimeout, err)}
+	}
+	return err
 }
 
 // unreachable counts a transport failure and wraps it.

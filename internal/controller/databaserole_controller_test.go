@@ -385,6 +385,32 @@ var _ = Describe("DatabaseRole controller", func() {
 		Eventually(func(g Gomega) { expectLogin(g, secret) }).Should(Succeed())
 	})
 
+	It("gives up on a statement that hangs, without holding up the other resources", func() {
+		other := newFixture()
+		DeferCleanup(other.cleanup)
+
+		By("locking a catalog of the tenant database: the operator's next query on it waits for ever")
+		blocker, err := pg.Connect(ctx, f.db.Spec.Name)
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { _ = blocker.Close(ctx) }()
+		_, err = blocker.Exec(ctx, "BEGIN; LOCK TABLE pg_catalog.pg_namespace IN ACCESS EXCLUSIVE MODE")
+		Expect(err).NotTo(HaveOccurred())
+
+		synced := expectNotSynced(f.role, pgtenantv1alpha1.ReasonServerUnreachable)
+		Expect(synced.Message).To(ContainSubstring("did not answer within"))
+
+		By("the worker is not stuck: drift on another tenant is still repaired")
+		execSQL("postgres", fmt.Sprintf(`ALTER ROLE %q CREATEDB`, other.role.Spec.RoleName))
+		Eventually(func(g Gomega) bool {
+			return queryBool(g, "postgres", "SELECT rolcreatedb FROM pg_roles WHERE rolname = $1", other.role.Spec.RoleName)
+		}).Should(BeFalse())
+
+		By("releasing the lock")
+		_, err = blocker.Exec(ctx, "ROLLBACK")
+		Expect(err).NotTo(HaveOccurred())
+		expectSynced(f.role)
+	})
+
 	It("refuses a roleName that overlaps the login roles of another DatabaseRole", func() {
 		time.Sleep(1100 * time.Millisecond) // see the Database test: timestamps have a one-second resolution
 		clash := f.newRole()

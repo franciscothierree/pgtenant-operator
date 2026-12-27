@@ -90,7 +90,8 @@ func (r *DatabaseRoleReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if !controllerutil.ContainsFinalizer(role, pgtenantv1alpha1.Finalizer) {
 			return ctrl.Result{}, nil
 		}
-		if err := r.finalize(ctx, role); err != nil {
+		finalize := func(ctx context.Context) error { return r.finalize(ctx, role) }
+		if err := r.withDeadline(ctx, finalize); err != nil {
 			return r.updateStatus(ctx, role, role.DeepCopy(), ctrl.Result{}, err)
 		}
 		return ctrl.Result{}, r.removeFinalizer(ctx, role)
@@ -105,7 +106,11 @@ func (r *DatabaseRoleReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	original := role.DeepCopy()
-	requeueAfter, err := r.sync(ctx, role)
+	var requeueAfter time.Duration
+	err := r.withDeadline(ctx, func(ctx context.Context) (err error) {
+		requeueAfter, err = r.sync(ctx, role)
+		return err
+	})
 	return r.updateStatus(ctx, role, original, ctrl.Result{RequeueAfter: requeueAfter}, err)
 }
 
