@@ -46,6 +46,7 @@ func NewPostgresServerReconciler(mgr ctrl.Manager, opts Options) *PostgresServer
 
 // +kubebuilder:rbac:groups=pgtenant.dev,resources=postgresservers,verbs=get;list;watch
 // +kubebuilder:rbac:groups=pgtenant.dev,resources=postgresservers/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile probes the server and updates the status.

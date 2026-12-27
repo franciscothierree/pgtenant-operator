@@ -54,7 +54,6 @@ func NewDatabaseReconciler(mgr ctrl.Manager, opts Options) *DatabaseReconciler {
 // +kubebuilder:rbac:groups=pgtenant.dev,resources=databases,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=pgtenant.dev,resources=databases/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=pgtenant.dev,resources=databases/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update
 
 // Reconcile moves PostgreSQL towards the Database spec, or applies the
 // deletion policy when the object is being deleted.
