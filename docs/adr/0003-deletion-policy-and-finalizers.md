@@ -34,7 +34,10 @@ it.
 
 - an object that was refused because its names collide with an older
   `DatabaseRole` or with the operator's admin role never owned those roles:
-  it is released without touching them;
+  it is released without touching them. The collision with an older object
+  is checked first and needs neither the `PostgresServer` nor PostgreSQL, as
+  for a `Database`; the collision with the admin role needs the
+  `PostgresServer` and its admin Secret, which name that role;
 - with an open session on either login role, nothing is dropped
   (`ActiveConnections`);
 - `pg_shdepend` is read before anything is changed (`RoleDependencies`). If
@@ -59,7 +62,8 @@ it.
 - An accidental delete with the default policy loses nothing in PostgreSQL.
 - With `Drop`, the object can stay in `Terminating` for as long as a client is
   connected or the role owns data; the condition says why. The same holds
-  while the server is unreachable or its `PostgresServer` is missing.
+  while the server is unreachable or its `PostgresServer` is missing, except
+  for an object refused for a name conflict with an older one.
 - A tenant role that created tables can only be dropped after its data is
   gone, typically by deleting the `Database` with `Drop`.
 - If the `Database` object is deleted with `Retain` before the

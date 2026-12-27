@@ -534,6 +534,17 @@ func (r *DatabaseRoleReconciler) finalize(ctx context.Context, role *pgtenantv1a
 		return nil
 	}
 
+	// Checked before the server is needed, as for a Database: an object that
+	// never owned its roles is released even while PostgreSQL is unreachable.
+	if err := r.nameConflict(ctx, role); err != nil {
+		if _, isConflict := errors.AsType[*blockedError](err); !isConflict {
+			return err
+		}
+		// The roles belong to the older object and are not this one's to drop.
+		logf.FromContext(ctx).Info("Not dropping roles claimed by an older object", "role", role.Spec.RoleName)
+		return nil
+	}
+
 	server, cfg, err := r.resolveServer(ctx, role.Namespace, role.Spec.ServerRef.Name)
 	if err != nil {
 		return err
@@ -548,15 +559,6 @@ func (r *DatabaseRoleReconciler) finalize(ctx context.Context, role *pgtenantv1a
 		return err
 	}
 	defer admin.Close(ctx)
-
-	if err := r.nameConflict(ctx, role); err != nil {
-		if _, isConflict := errors.AsType[*blockedError](err); !isConflict {
-			return err
-		}
-		// The roles belong to the older object and are not this one's to drop.
-		logf.FromContext(ctx).Info("Not dropping roles claimed by an older object", "role", role.Spec.RoleName)
-		return nil
-	}
 
 	group := role.Spec.RoleName
 	slotA, slotB := loginRoles(group)

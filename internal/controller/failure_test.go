@@ -251,4 +251,40 @@ var _ = Describe("Failure modes", Ordered, func() {
 		expectSynced(f.role)
 		expectLogin(Default, f.credentials())
 	})
+
+	It("releases a DatabaseRole refused for a name conflict while PostgreSQL is unreachable", func() {
+		proxy, err := pgtest.NewProxy(pg.Host + ":" + itoa(pg.Port))
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(proxy.Close)
+
+		mgr := startManager(managerConfig{})
+		defer mgr.stop()
+
+		f := newServerFixture(proxy.Port())
+		DeferCleanup(f.cleanup)
+		f.db = f.newDatabase()
+		Expect(k8sClient.Create(ctx, f.db)).To(Succeed())
+		f.role = f.newRole()
+		Expect(k8sClient.Create(ctx, f.role)).To(Succeed())
+		expectSynced(f.role)
+
+		proxy.Cut()
+		expectNotSynced(f.role, pgtenantv1alpha1.ReasonServerUnreachable)
+
+		time.Sleep(1100 * time.Millisecond) // creation timestamps have a one-second resolution
+		clash := f.newRole()
+		clash.Name, clash.Spec.RoleName = "clash", f.loginA()
+		clash.Spec.DeletionPolicy = pgtenantv1alpha1.DeletionPolicyDrop
+		Expect(k8sClient.Create(ctx, clash)).To(Succeed())
+		expectNotSynced(clash, pgtenantv1alpha1.ReasonRoleNameConflict)
+
+		By("deleting it with Drop: it never owned the roles, so it does not wait for the server")
+		Expect(k8sClient.Delete(ctx, clash)).To(Succeed())
+		expectGone(clash)
+
+		proxy.Restore()
+		expectSynced(f.role)
+		Expect(roleExists(Default, f.loginA())).To(BeTrue())
+		expectLogin(Default, f.credentials())
+	})
 })
