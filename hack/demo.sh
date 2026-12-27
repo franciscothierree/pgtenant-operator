@@ -81,9 +81,11 @@ $K logs -n "$NS" deploy/orders-client -c session --tail=2
 
 step "4/5 Manual drift: escalate the role and change its password by hand"
 drift_start="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-sql "ALTER ROLE orders SUPERUSER"
-sql "ALTER ROLE orders_a PASSWORD 'changed-by-hand'"
-echo "before repair: $(psql_admin "SELECT 'orders superuser=' || rolsuper FROM pg_roles WHERE rolname = 'orders'")"
+active="$(secret_username)"
+# One psql call, so that the state shown is the one right after the change.
+drift="ALTER ROLE orders SUPERUSER; ALTER ROLE ${active} PASSWORD 'changed-by-hand'"
+printf 'postgres=# %s;\n' "$drift"
+echo "before repair: $(psql_admin "$drift; SELECT 'orders superuser=' || rolsuper FROM pg_roles WHERE rolname = 'orders'" | tail -1)"
 wait_for 60 "the operator to repair the drift" sh -c \
   "[ \"\$($K exec -n $NS postgres-0 -- psql -U postgres -At -c \"SELECT rolsuper FROM pg_roles WHERE rolname = 'orders'\")\" = f ] && $K exec -n $NS postgres-0 -- psql \"\$($K get secret orders-db-credentials -n $NS -o jsonpath='{.data.uri}' | base64 -d)\" -c 'SELECT 1'"
 echo "after repair:  $(psql_admin "SELECT 'orders superuser=' || rolsuper FROM pg_roles WHERE rolname = 'orders'")"
@@ -92,7 +94,7 @@ run $K get events -n "$NS" --field-selector reason=DriftRepaired \
 echo "drift counter exposed to Prometheus:"
 operator_metrics | grep '^pgtenant_drift_repairs_total'
 sleep 3
-echo "the client during the drift (new logins failed until the password was put back, the open session never noticed):"
+echo "the client during the drift (logins fail between the change and the repair, the open session does not notice):"
 client_logs reconnect "$drift_start" | awk '/FAIL/ { fails++; if (fails == 1) print; next } { last = $0 } END { printf "  ... %d failed attempt(s) in total\n", fails; print last }'
 client_logs session "$drift_start" | tail -1
 
