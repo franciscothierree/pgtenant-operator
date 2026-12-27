@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# ubuntu-latest ships Docker, kind, kubectl and Helm; Go comes from go.mod.
+jobs:
+  test:
+    name: Lint, unit and envtest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+      - name: Generated files are committed
+        run: make verify-generated
+      # golangci-lint, go vet, helm lint, then the unit and envtest suites.
+      # The envtest suite starts PostgreSQL with the runner's Docker daemon.
+      - name: make test
+        run: make test
+
+  e2e:
+    name: kind end-to-end
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+      - name: make test-e2e
+        run: make test-e2e
+      - name: Operator logs
+        if: failure()
+        run: kubectl logs -n pgtenant-system -l app.kubernetes.io/name=pgtenant-operator --tail=-1 --prefix
