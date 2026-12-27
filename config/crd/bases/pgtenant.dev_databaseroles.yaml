@@ -149,6 +149,8 @@ spec:
                 x-kubernetes-validations:
                 - message: names starting with pg_ are reserved by PostgreSQL
                   rule: '!self.startsWith(''pg_'')'
+                - message: public and none are reserved by PostgreSQL
+                  rule: '!(self in [''public'', ''none''])'
               rotation:
                 description: |-
                   rotation schedule. Without it the credential is rotated only on demand

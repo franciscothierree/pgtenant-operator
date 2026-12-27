@@ -15,8 +15,9 @@ What an object can state about itself is validated in the CRD
 (`api/v1alpha1/*_types.go`), with schema markers and CEL:
 
 - database and role names match a lowercase identifier pattern, which also
-  makes them safe to quote; names starting with `pg_` and the databases
-  `postgres`, `template0`, `template1` are refused;
+  makes them safe to quote; names starting with `pg_`, the databases
+  `postgres`, `template0`, `template1` and the role names `public` and `none`
+  are refused;
 - `spec.rotation.interval` is at least 1m and `gracePeriod` is shorter than
   `interval`;
 - enumerations for `deletionPolicy`, `sslMode` and privileges.

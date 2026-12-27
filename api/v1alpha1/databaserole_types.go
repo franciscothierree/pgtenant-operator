@@ -92,6 +92,7 @@ type DatabaseRoleSpec struct {
 	// it and take turns being the active credential. Immutable.
 	// +kubebuilder:validation:Pattern=`^[a-z_][a-z0-9_]{0,60}$`
 	// +kubebuilder:validation:XValidation:rule="!self.startsWith('pg_')",message="names starting with pg_ are reserved by PostgreSQL"
+	// +kubebuilder:validation:XValidation:rule="!(self in ['public', 'none'])",message="public and none are reserved by PostgreSQL"
 	// +required
 	RoleName string `json:"roleName"`
 

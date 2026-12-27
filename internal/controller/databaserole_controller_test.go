@@ -455,6 +455,8 @@ var _ = Describe("DatabaseRole controller", func() {
 		},
 		Entry("reserved prefix", func(r *pgtenantv1alpha1.DatabaseRole) { r.Spec.RoleName = "pg_monitor" },
 			"reserved by PostgreSQL"),
+		Entry("reserved role name", func(r *pgtenantv1alpha1.DatabaseRole) { r.Spec.RoleName = "public" },
+			"public and none are reserved"),
 		Entry("rotation faster than a minute", func(r *pgtenantv1alpha1.DatabaseRole) {
 			r.Spec.Rotation = &pgtenantv1alpha1.Rotation{
 				Interval:    metav1.Duration{Duration: 30 * time.Second},
