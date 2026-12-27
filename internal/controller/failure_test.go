@@ -114,7 +114,14 @@ var _ = Describe("Failure modes", Ordered, func() {
 		restarted := startManager(managerConfig{})
 		defer restarted.stop()
 		expectSynced(f.role)
-		expectLogin(Default, f.credentials())
+		secret := f.credentials()
+		expectLogin(Default, secret)
+
+		By("the credential is on the second login role: the first one is open and could be in use")
+		Expect(string(secret.Data[SecretKeyUsername])).To(Equal(f.loginB()))
+		Expect(secret.Annotations[annotationPreviousRetired]).To(Equal("false"))
+		Expect(queryBool(Default, "postgres", "SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", f.loginA())).
+			To(BeTrue(), "the first login role keeps its grace period, with a password nobody received")
 	})
 
 	It("converges after a crash in the middle of a rotation, without ever invalidating the Secret", func() {
