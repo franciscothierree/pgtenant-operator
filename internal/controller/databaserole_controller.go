@@ -138,21 +138,23 @@ func (r *DatabaseRoleReconciler) sync(ctx context.Context, role *pgtenantv1alpha
 		return 0, err
 	}
 
-	// Each step reports its repairs as soon as it is done, so that a failure
-	// further down does not hide them.
+	// Repairs are reported once per pass, in one event, also when a later
+	// step fails.
+	var repairs []string
+	defer func() {
+		if drifted {
+			r.recordDrift(ctx, role, databaseRoleKind, repairs)
+		}
+	}()
 	changes, err := r.syncGrants(ctx, role, admin, cfg, db.Spec.Name)
-	if drifted {
-		r.recordDrift(ctx, role, databaseRoleKind, changes)
-	}
+	repairs = append(repairs, changes...)
 	if err != nil {
 		return 0, err
 	}
 
 	target := credentialTarget{server: server, cfg: cfg, database: db.Spec.Name}
 	cred, changes, err := r.syncCredential(ctx, role, admin, target)
-	if drifted {
-		r.recordDrift(ctx, role, databaseRoleKind, changes)
-	}
+	repairs = append(repairs, changes...)
 	if err != nil {
 		return 0, err
 	}

@@ -118,8 +118,9 @@ var _ = Describe("pgtenant-operator on kind", Ordered, func() {
 		const series = `pgtenant_drift_repairs_total{kind="DatabaseRole",type="password"}`
 		before := metric(series)
 
-		mustPsql("ALTER ROLE shop_a PASSWORD 'changed-by-hand'")
-		mustPsql("ALTER ROLE shop SUPERUSER")
+		// One statement list, hence one transaction: the operator sees both
+		// changes in the same pass and reports them in one event.
+		mustPsql("ALTER ROLE shop_a PASSWORD 'changed-by-hand'; ALTER ROLE shop SUPERUSER")
 
 		Eventually(login).WithArguments("shop").Should(Equal("shop_a"))
 		Eventually(func() (string, error) {
